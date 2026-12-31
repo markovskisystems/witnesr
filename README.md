@@ -8,25 +8,27 @@ AI agents fight over shared systems and claim work is "done" when it
 silently failed. [Scopr](https://github.com/markovskisystems/scopr)
 registers what each agent may do and verifies done-claims against
 reality. Witnesr is the neutral witness: every verdict is sealed into a
-hash-chained, signed ledger that neither side can rewrite afterwards.
+hash-chained, Ed25519-signed ledger that neither side can rewrite afterwards.
 
 ## What it does
 
 - **Hash-chained verdict ledger** — each entry's hash covers the previous
-  hash plus the canonical JSON record; entries are HMAC-signed. Tamper
-  with any record and the chain breaks visibly.
+  hash plus the canonical JSON record; entries are Ed25519-signed.
+  Tamper with any record and the chain breaks visibly.
 - **Replay** — reconstruct any job's timeline (contract → claims →
   verdict) from the ledger alone, in order.
 - **Evidence packs** — export a signed JSON pack (entries + chain proof)
-  for insurance, audit, or dispute. Anyone with the key can verify it
-  offline; a tampered pack fails.
-- **Cross-owner records** — both owners get the same sealed record.
+  for insurance, audit, or dispute. Anyone can verify it offline with
+  the **public key only**; a tampered pack fails.
+- **Cross-owner records** — both owners get the same sealed record, and
+  neither can forge the other's copy: verification needs no secret.
 
 ## Quickstart
 
 ```bash
-export WITNESR_KEY='change-me'
+pip install -r requirements.txt   # cryptography, for Ed25519
 python3 examples/demo.py        # append, verify, tamper, watch it fail
+export WITNESR_PRIVATE_KEY='...'  # base64 raw Ed25519 private key
 python3 -m witnesr.cli --db witnesr.db init
 python3 -m witnesr.cli --db witnesr.db append --contract-id job-1 '{"result":"VERIFIED"}'
 python3 -m witnesr.cli --db witnesr.db verify
@@ -35,12 +37,18 @@ python3 -m witnesr.cli --db witnesr.db export --contract-id job-1
 python3 -m witnesr.cli verify-pack evidence-pack.json
 ```
 
-Python stdlib only. SQLite storage.
+SQLite storage. Ed25519 via `cryptography`; HMAC-SHA256 fallback
+(stdlib only, `WITNESR_KEY`) for environments without it — symmetric,
+so weaker for cross-owner use. Pack format v2 (v1 HMAC packs must be
+re-exported).
 
 ## Honest limits
 
-- HMAC signing: whoever holds the key can forge. Cross-owner neutrality
-  needs asymmetric signatures / third-party anchoring (planned, not built).
+- Ed25519 packs verify with the public key, but an embedded public key
+  only proves internal consistency — pin the issuer's real public key
+  out-of-band, or an attacker can re-sign a fake pack with their own key.
+  Third-party anchoring / timestamping not built yet.
+- Private key compromise = forgery until rotation (rotation not built).
 - The ledger proves records weren't altered after sealing; it cannot prove
   an event that was never appended happened.
 - No PDF packs, no Scopr auto-ingestion, no anchoring yet — Suite v4 core.

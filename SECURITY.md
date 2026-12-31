@@ -1,14 +1,24 @@
 # Security — Witnesr
 
-- Signing key comes from `WITNESR_KEY` env var only; never commit it,
-  never log it. Rotate by re-sealing under a new ledger (key rotation
-  tooling not built yet).
-- Threat model: an attacker with DB write access but not the key cannot
-  alter, delete, or forge entries without verification failing. An
-  attacker with the key can forge — HMAC is symmetric; asymmetric
-  signatures / external anchoring are the planned fix for true
-  cross-owner neutrality.
+- Signing: Ed25519 preferred (`WITNESR_PRIVATE_KEY`, base64 raw key).
+  Evidence packs verify with the public key only — no secret needed to
+  check a record, so neither owner can forge the other's copy. HMAC
+  fallback (`WITNESR_KEY`) is symmetric and weaker; use only where
+  `cryptography` is unavailable. Keys from env only; never commit or
+  log them. Key rotation tooling not built yet.
+- Pin the issuer's public key out-of-band. A pack's embedded public key
+  proves internal consistency only; an attacker can re-sign a fake pack
+  with their own keypair, and only a pinned key catches that.
+- Threat model: an attacker with DB write access but not the private
+  key cannot alter, delete, reorder, truncate, or forge entries without
+  verification failing (adversarial tests cover each). An attacker with
+  the private key can forge until rotation. External anchoring /
+  trusted timestamping not built yet.
+- Guards: 64 KiB payload cap, kind/contract length caps, sane-timestamp
+  check, idempotency keys against duplicate appends, atomic appends
+  under concurrency, DB file chmod 600, fsync on commit
+  (`synchronous=FULL`), constant-time hash/signature compares.
 - Verification is offline and read-only: `verify` / `verify-pack` never
   modify the ledger.
-- Report issues privately to the maintainer; do not test against systems
-  you don't own.
+- Report issues privately to the maintainer; do not test against
+  systems you don't own.

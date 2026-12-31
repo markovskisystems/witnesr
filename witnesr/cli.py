@@ -1,13 +1,13 @@
-"""Witnesr CLI: init / append / verify / replay / export / verify-pack.
-Key from WITNESR_KEY env var. Stdlib only."""
+"""Witnesr CLI: keygen / init / append / verify / replay / export / verify-pack.
+Ed25519 via WITNESR_PRIVATE_KEY (preferred) or HMAC via WITNESR_KEY."""
 import argparse, json, os, sys
-from .ledger import Ledger, verify_pack
+from .ledger import Ledger, verify_pack, generate_keypair
 
 def main(argv=None):
     p = argparse.ArgumentParser(prog="witnesr")
     p.add_argument("--db", default="witnesr.db")
     sub = p.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("init")
+    sub.add_parser("init"); sub.add_parser("keygen")
     a = sub.add_parser("append"); a.add_argument("--kind", default="verdict")
     a.add_argument("--contract-id"); a.add_argument("payload", help="JSON object")
     sub.add_parser("verify")
@@ -16,15 +16,19 @@ def main(argv=None):
     e.add_argument("--out", default="evidence-pack.json")
     v = sub.add_parser("verify-pack"); v.add_argument("pack")
     args = p.parse_args(argv)
-    key = os.environ.get("WITNESR_KEY", "")
-    if not key:
-        print("WITNESR_KEY env var required", file=sys.stderr); return 2
+    if args.cmd == "keygen":
+        priv, pub = generate_keypair()
+        print("WITNESR_PRIVATE_KEY=" + priv)
+        print("public key (share/pin this): " + pub)
+        return 0
+    priv = os.environ.get("WITNESR_PRIVATE_KEY") or None
+    key = os.environ.get("WITNESR_KEY", "") or None
     if args.cmd == "verify-pack":
         pack = json.load(open(args.pack))
-        ok, problems = verify_pack(pack, key)
+        ok, problems = verify_pack(pack, key=key)
         print("PACK VALID" if ok else "PACK INVALID: " + "; ".join(problems))
         return 0 if ok else 1
-    led = Ledger(args.db, key)
+    led = Ledger(args.db, key=key, private_key=priv)
     if args.cmd == "init":
         print(f"ledger ready at {args.db} ({len(led.entries())} entries)")
     elif args.cmd == "append":
