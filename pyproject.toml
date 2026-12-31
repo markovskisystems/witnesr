@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "witnesr"
+version = "4.0.0"
+description = "Evidence layer of the Agent Referee: hash-chained Ed25519-signed verdict ledger, replay, evidence packs. Scopr authorizes. Tripwr detects. Witnesr proves."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Business Source License 1.1" }
+authors = [{ name = "Aleksandar Markovski" }]
+keywords = ["ai-agents", "audit", "evidence", "hash-chain", "ed25519", "agent-security"]
+dependencies = ["cryptography>=42.0.0,<60"]
+
+[project.urls]
+Homepage = "https://markovskisystems.github.io/"
+Repository = "https://github.com/markovskisystems/witnesr"
+
+[tool.setuptools]
+packages = ["witnesr"]

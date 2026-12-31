@@ -1,6 +1,8 @@
 # Witnesr — the evidence layer of the Agent Referee
 
-**Markovski Systems · Suite v4 (coming soon — local core, not yet released)**
+**Markovski Systems · Suite v4.0**
+
+[![tests](https://github.com/markovskisystems/witnesr/actions/workflows/tests.yml/badge.svg)](https://github.com/markovskisystems/witnesr/actions/workflows/tests.yml)
 
 *Scopr authorizes. Tripwr detects. Witnesr proves.*
 
@@ -51,7 +53,7 @@ re-exported).
 - Private key compromise = forgery until rotation (rotation not built).
 - The ledger proves records weren't altered after sealing; it cannot prove
   an event that was never appended happened.
-- No PDF packs, no Scopr auto-ingestion, no anchoring yet — Suite v4 core.
+- No PDF packs, no Scopr auto-ingestion, no anchoring yet.
 
 ## Licence
 
