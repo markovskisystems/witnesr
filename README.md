@@ -27,17 +27,28 @@ hash-chained, Ed25519-signed ledger that neither side can rewrite afterwards.
 
 ## Quickstart
 
+Install from GitHub (not on PyPI yet — that needs a PyPI account and a
+release step, planned as a future step):
+
 ```bash
-pip install -r requirements.txt   # cryptography, for Ed25519
-python3 examples/demo.py        # append, verify, tamper, watch it fail
+pip install git+https://github.com/markovskisystems/witnesr.git
+witnesr keygen   # prints WITNESR_PRIVATE_KEY + the public key to pin
 export WITNESR_PRIVATE_KEY='...'  # base64 raw Ed25519 private key
-python3 -m witnesr.cli --db witnesr.db init
-python3 -m witnesr.cli --db witnesr.db append --contract-id job-1 '{"result":"VERIFIED"}'
-python3 -m witnesr.cli --db witnesr.db verify
-python3 -m witnesr.cli --db witnesr.db replay job-1
-python3 -m witnesr.cli --db witnesr.db export --contract-id job-1
-python3 -m witnesr.cli verify-pack evidence-pack.json
+witnesr --db witnesr.db init
+witnesr --db witnesr.db append --contract-id job-1 '{"result":"VERIFIED"}'
+witnesr --db witnesr.db verify
+witnesr --db witnesr.db replay job-1
+witnesr --db witnesr.db export --contract-id job-1
+witnesr verify-pack evidence-pack.json --public-key '<public key>'
 ```
+
+Full Agent Referee tour (Scopr claims → 409 `stop_and_ask` →
+probe-verified done-claim → sealed here → pack verified):
+`pip install git+https://github.com/markovskisystems/scopr.git` then
+`scopr quickstart` — see the
+[Scopr quickstart](https://github.com/markovskisystems/scopr/blob/main/QUICKSTART.md).
+From a clone, `python3 examples/demo.py` appends, verifies, tampers,
+and watches verification fail.
 
 SQLite storage. Ed25519 via `cryptography`; HMAC-SHA256 fallback
 (stdlib only, `WITNESR_KEY`) for environments without it — symmetric,
