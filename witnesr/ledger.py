@@ -14,6 +14,23 @@ Tampering with any entry breaks its hash, its signature, and every
 subsequent prev_hash link. Tail truncation / rollback of the DB alone
 is NOT detectable without an external anchor (pinned tip hash / count);
 see Ledger.verify(expected_tip_hash=...) and verify_pack(...).
+
+Key rotation (Ed25519 only): Ledger.rotate_key(new_private_key) seals
+a dual-signed "key_rotation" entry into the chain itself — signed by
+BOTH the old and the new key — so entries before it verify under the
+old key and entries from it onward under the new key, with no schema
+change and old ledgers untouched. A verifier pins the ROOT (original)
+public key and validates the whole rotation chain (key history);
+evidence packs exported after a rotation (pack v4) and tip anchors
+carry that history. Unrotated ledgers still export pack v3.
+
+Tip anchoring: Ledger.export_anchor() mints a signed statement of
+{entry_count, last_seq, tip_hash, time, key history}. Stored
+EXTERNALLY (somewhere the ledger writer cannot rewrite) and checked
+via Ledger.verify(anchor=...) / verify_pack(..., anchor=...), it
+detects rollback/truncation/forking below the anchored tip. Anchors
+are monotonic: keep the LATEST anchor and pass it as previous_anchor
+so a replayed stale anchor is rejected.
 """
 import base64, hashlib, hmac, json, math, os, sqlite3, stat, threading
 from contextlib import contextmanager
@@ -42,6 +59,23 @@ PACK_FIELDS = {"pack_version", "issuer", "exported_at", "contract_id",
                "last_seq", "entries", "tip_hash",
                "chain_valid_at_export", "pack_signature"}
 PACK_FIELDS_V3 = PACK_FIELDS | {"entries_digest"}
+# Pack v4 = v3 + the full key history, exported only once a ledger
+# has rotated; unrotated ledgers keep exporting v3 so existing
+# verifiers/consumers are unaffected until rotation is actually used.
+PACK_FIELDS_V4 = PACK_FIELDS_V3 | {"key_history"}
+ROTATION_KIND = "key_rotation"  # reserved: only rotate_key() may seal it
+MAX_ROTATIONS = 128  # history cap: unbounded histories are a CPU DoS
+ROTATION_FIELDS = {"type", "version", "rotation_index",
+                   "old_public_key", "new_public_key",
+                   "effective_from_seq", "rotated_at",
+                   "prev_rotation_hash", "rotation_hash",
+                   "old_signature", "new_signature"}
+HISTORY_FIELDS = {"version", "root_public_key", "current_public_key",
+                  "rotations"}
+ANCHOR_FIELDS = {"anchor_version", "issuer", "anchored_at",
+                 "entry_count", "last_seq", "tip_hash", "sig_alg",
+                 "public_key", "key_history", "key_history_digest",
+                 "anchor_signature"}
 
 def canonical(obj) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"),
@@ -319,6 +353,209 @@ class Signer:
             return hmac.compare_digest(expect, sig)
         except Exception:
             return False
+
+# --- key rotation: dual-signed records + validated key history ---
+def _rotation_core(rec):
+    return {k: rec.get(k) for k in
+            ("type", "version", "rotation_index", "old_public_key",
+             "new_public_key", "effective_from_seq", "rotated_at",
+             "prev_rotation_hash")}
+
+def _rotation_msg(rec):
+    return "witnesr-key-rotation-v1:" + canonical(_rotation_core(rec))
+
+def _rotation_hash(rec):
+    return hashlib.sha256(_rotation_msg(rec).encode()).hexdigest()
+
+def _make_rotation_record(index, old_signer, new_signer,
+                          effective_from_seq, ts, prev_rotation_hash):
+    rec = {"type": "witnesr-key-rotation", "version": 1,
+           "rotation_index": index,
+           "old_public_key": old_signer.pub_b64,
+           "new_public_key": new_signer.pub_b64,
+           "effective_from_seq": effective_from_seq,
+           "rotated_at": float(ts),
+           "prev_rotation_hash": prev_rotation_hash}
+    msg = _rotation_msg(rec)
+    rec["rotation_hash"] = hashlib.sha256(msg.encode()).hexdigest()
+    # BOTH keys sign: the old key authorises its successor, the new
+    # key proves possession — neither half alone can move trust.
+    rec["old_signature"] = old_signer.sign(msg)
+    rec["new_signature"] = new_signer.sign(msg)
+    return rec
+
+def _valid_pubkey(v):
+    """Canonical base64, on-curve, non-small-order Ed25519 public key."""
+    if not isinstance(v, str):
+        return False
+    try:
+        return Signer(public_key=v).pub_b64 == v
+    except Exception:
+        return False
+
+def _validate_key_history(history, pinned_public_key=None):
+    """Validate a key history end to end. Returns (problems, info);
+    info is None when problems is non-empty. info carries the root /
+    current keys, every key in order, and the signing schedule
+    [(effective_from_seq, Signer)] — entries before the first
+    rotation belong to the root key (effective from seq 1)."""
+    problems = []
+    if not isinstance(history, dict) or set(history) != HISTORY_FIELDS:
+        return ["key history has missing/extra fields"], None
+    if history["version"] != 1 or isinstance(history["version"], bool):
+        problems.append("unsupported key history version")
+    root, current = history["root_public_key"], history["current_public_key"]
+    if not _valid_pubkey(root):
+        problems.append("key history root_public_key is not a valid "
+                        "Ed25519 public key")
+    if not _valid_pubkey(current):
+        problems.append("key history current_public_key is not a valid "
+                        "Ed25519 public key")
+    rotations = history["rotations"]
+    if not isinstance(rotations, list):
+        return problems + ["key history rotations must be a list"], None
+    if len(rotations) > MAX_ROTATIONS:
+        return problems + [f"too many rotations (max {MAX_ROTATIONS})"], None
+    keys = [root]
+    schedule = [(1, Signer(public_key=root))] if _valid_pubkey(root) else []
+    prev_hash, prev_seq, prev_ts = GENESIS, 0, None
+    now = time.time()
+    for i, rec in enumerate(rotations, start=1):
+        where = f"rotation {i}"
+        if not isinstance(rec, dict) or set(rec) != ROTATION_FIELDS:
+            problems.append(f"{where}: record has missing/extra fields")
+            continue
+        if rec["type"] != "witnesr-key-rotation" or rec["version"] != 1 \
+                or isinstance(rec["version"], bool):
+            problems.append(f"{where}: bad type/version")
+        if rec["rotation_index"] != i \
+                or isinstance(rec["rotation_index"], bool):
+            problems.append(f"{where}: rotation_index out of order "
+                            "(skipped/reordered rotation?)")
+        if rec["old_public_key"] != keys[-1]:
+            problems.append(f"{where}: old_public_key does not continue "
+                            "the key history (skipped/forged rotation?)")
+        if not _valid_pubkey(rec["new_public_key"]):
+            problems.append(f"{where}: new_public_key is not a valid "
+                            "Ed25519 public key")
+        elif rec["new_public_key"] in keys:
+            # Rotating back to a retired (possibly compromised) key
+            # re-arms it; a genuine successor is always fresh.
+            problems.append(f"{where}: new_public_key reuses an earlier key")
+        seq = rec["effective_from_seq"]
+        if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
+            problems.append(f"{where}: bad effective_from_seq")
+        elif seq <= prev_seq:
+            problems.append(f"{where}: effective_from_seq not increasing "
+                            "(out-of-order rotation?)")
+        else:
+            prev_seq = seq
+        ts = rec["rotated_at"]
+        if not isinstance(ts, (int, float)) or isinstance(ts, bool) \
+                or not math.isfinite(ts) or ts <= 0 \
+                or ts > now + MAX_FUTURE_TS:
+            problems.append(f"{where}: bad/future rotated_at")
+        elif prev_ts is not None and ts < prev_ts - MAX_FUTURE_TS:
+            problems.append(f"{where}: rotated_at goes backwards")
+        else:
+            prev_ts = ts if prev_ts is None else max(prev_ts, ts)
+        if rec["prev_rotation_hash"] != prev_hash:
+            problems.append(f"{where}: prev_rotation_hash does not link "
+                            "to the previous rotation")
+        try:
+            expect_hash = _rotation_hash(rec)
+        except Exception:
+            expect_hash = None
+        if not isinstance(rec["rotation_hash"], str) or expect_hash is None \
+                or not hmac.compare_digest(expect_hash, rec["rotation_hash"]):
+            problems.append(f"{where}: rotation_hash mismatch (tampered?)")
+        # Dual signatures: unsigned, half-signed, or attacker-signed
+        # rotations all fail here.
+        try:
+            msg = _rotation_msg(rec)
+        except Exception:
+            msg = None
+        if msg is None or not _valid_pubkey(rec["old_public_key"]) \
+                or not Signer(public_key=rec["old_public_key"]).verify_sig(
+                    msg, rec["old_signature"]):
+            problems.append(f"{where}: old-key signature invalid "
+                            "(unsigned/forged rotation?)")
+        if msg is None or not _valid_pubkey(rec["new_public_key"]) \
+                or not Signer(public_key=rec["new_public_key"]).verify_sig(
+                    msg, rec["new_signature"]):
+            problems.append(f"{where}: new-key signature invalid "
+                            "(unsigned/forged rotation?)")
+        keys.append(rec["new_public_key"])
+        prev_hash = rec["rotation_hash"] \
+            if isinstance(rec["rotation_hash"], str) else prev_hash
+        if isinstance(seq, int) and not isinstance(seq, bool) and seq >= 1 \
+                and _valid_pubkey(rec["new_public_key"]):
+            schedule.append((seq, Signer(public_key=rec["new_public_key"])))
+    if keys[-1] != current:
+        problems.append("key history current_public_key is not the last "
+                        "rotation's new key")
+    if pinned_public_key is not None:
+        if not _valid_pubkey(pinned_public_key):
+            problems.append("pinned public key is not a valid Ed25519 "
+                            "public key")
+        elif pinned_public_key not in keys:
+            problems.append("pinned public key is not in the key history "
+                            "(pin the root/original key)")
+    if problems:
+        return problems, None
+    return [], {"root": root, "current": current, "keys": keys,
+                "rotations": rotations, "schedule": schedule}
+
+def _history_digest(history):
+    return hashlib.sha256(canonical(history).encode()).hexdigest()
+
+def _histories_compatible(a, b):
+    """True when one history is a prefix of the other (same root, same
+    rotation records in order): an anchor/pack from before a rotation
+    stays compatible with the ledger after it, a forked history
+    (different successor for the same old key) does not."""
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return False
+    if a.get("root_public_key") != b.get("root_public_key"):
+        return False
+    ra, rb = a.get("rotations"), b.get("rotations")
+    if not isinstance(ra, list) or not isinstance(rb, list):
+        return False
+    short, long = (ra, rb) if len(ra) <= len(rb) else (rb, ra)
+    return long[:len(short)] == short
+
+def _history_from_rotation_entries(rot_entries, fallback_root=None):
+    """Build a key-history dict from in-chain key_rotation entries.
+    Returns (history_or_None, problems); structural validation of the
+    records themselves is _validate_key_history's job."""
+    problems, records = [], []
+    for e in rot_entries:
+        if e.get("contract_id") is not None:
+            problems.append("key_rotation entry carries a contract_id")
+        if not isinstance(e.get("payload"), dict):
+            problems.append("key_rotation entry payload is not an object")
+            continue
+        rec = e["payload"]
+        if rec.get("effective_from_seq") != e.get("seq"):
+            problems.append("key_rotation entry seq does not match its "
+                            "effective_from_seq")
+        records.append(rec)
+    if problems and not records:
+        return None, problems
+    root = records[0].get("old_public_key") if records else fallback_root
+    current = records[-1].get("new_public_key") if records else fallback_root
+    history = {"version": 1, "root_public_key": root,
+               "current_public_key": current, "rotations": records}
+    return history, problems
+
+def _signer_for_seq(schedule, seq):
+    chosen = schedule[0][1]
+    for effective, signer in schedule:
+        if seq >= effective:
+            chosen = signer
+        else:
+            break
+    return chosen
 
 def sign(key: bytes, h: str) -> str:  # legacy helper
     return hmac.new(key, h.encode(), hashlib.sha256).hexdigest()
@@ -613,6 +850,12 @@ class Ledger:
         if not isinstance(payload, dict):
             raise TypeError("payload must be a JSON object (dict)")
         kind = _norm_text("kind", kind, MAX_KIND_LEN)
+        if kind == ROTATION_KIND:
+            # Reserved: a hand-appended "rotation" could only ever be
+            # a forgery attempt or confusion; rotate_key() seals the
+            # real, dual-signed record.
+            raise ValueError(
+                f"kind {ROTATION_KIND!r} is reserved; use rotate_key()")
         contract_id = _norm_text("contract_id", contract_id,
                                  MAX_CONTRACT_LEN, allow_none=True)
         _check_payload(payload)
@@ -636,6 +879,17 @@ class Ledger:
                 or ts > time.time() + MAX_FUTURE_TS:
             raise ValueError("ts must be a sane Unix timestamp")
         ts = float(ts)
+        return self._append_entry(kind, payload, body, contract_id, ts,
+                                  idempotency_key, self.signer, self.signer)
+
+    def _append_entry(self, kind, payload, body, contract_id, ts,
+                      idempotency_key, entry_signer, tip_signer,
+                      expected_tip_hash=None):
+        """Seal one entry. entry_signer signs the new entry;
+        tip_signer must have signed the current tip (the same key
+        for a normal append; old vs new key across a rotation).
+        expected_tip_hash, when given, aborts if the tip moved since
+        the caller verified the chain (rotation race guard)."""
         with self._lock, self.db:
             self.db.execute("BEGIN IMMEDIATE")
             # A trigger planted after open must be caught here, not
@@ -673,12 +927,20 @@ class Ledger:
                     # each) blocked every append. Full-chain health
                     # remains verify()'s job; normal append likewise
                     # only authenticates the tip it extends.
-                    problems = []
+                    # The original may predate a rotation: authenticate
+                    # it under the key effective at its seq, not
+                    # blindly under today's signing key.
+                    history, hproblems, info = self._history_locked()
+                    problems = list(hproblems)
+                    def signer_at(seq):
+                        if info is not None and isinstance(seq, int):
+                            return _signer_for_seq(info["schedule"], seq)
+                        return self.signer
                     if not isinstance(d["payload"], dict):
                         problems.append("stored payload unparseable")
-                    else:
+                    elif not problems:
                         ok, problems = verify_entries(
-                            [d], signer=self.signer, partial=True)
+                            [d], signer=signer_at(d["seq"]), partial=True)
                     if not problems:
                         if d["seq"] == 1:
                             if d["prev_hash"] != GENESIS:
@@ -692,7 +954,7 @@ class Ledger:
                             else:
                                 pred = self._row_entry(pred_row)
                                 ok, pp = verify_entries(
-                                    [pred], signer=self.signer,
+                                    [pred], signer=signer_at(pred["seq"]),
                                     partial=True)
                                 if pp or pred["hash"] != d["prev_hash"]:
                                     problems.append(
@@ -708,14 +970,22 @@ class Ledger:
             row = self.db.execute(
                 "SELECT seq, hash, signature FROM entries "
                 "ORDER BY seq DESC LIMIT 1").fetchone()
+            if expected_tip_hash is not None and (
+                    (row["hash"] if row else GENESIS)
+                    != expected_tip_hash):
+                raise ValueError(
+                    "ledger tip changed during rotation; retry")
             if row:
                 # Refuse to extend a chain whose tip this key did not
                 # sign: wrong-key appends used to pollute the ledger
                 # with entries no verifier of either key accepts.
+                # This is also what stops a stale pre-rotation key
+                # appending after rotation: the tip (the rotation
+                # entry or later) is signed by the new key.
                 if not isinstance(row["seq"], int) \
                         or not isinstance(row["hash"], str) \
-                        or not self.signer.verify_sig(row["hash"],
-                                                      row["signature"]):
+                        or not tip_signer.verify_sig(row["hash"],
+                                                     row["signature"]):
                     raise ValueError(
                         "ledger tip does not verify under this signing "
                         "key (wrong key or tampered tip); refusing to append")
@@ -734,7 +1004,7 @@ class Ledger:
             seq = (row["seq"] + 1) if row else 1
             prev = row["hash"] if row else GENESIS
             h = entry_hash(prev, seq, ts, kind, contract_id, payload)
-            sig = self.signer.sign(h)
+            sig = entry_signer.sign(h)
             self.db.execute(
                 "INSERT INTO entries(seq,ts,kind,contract_id,payload,prev_hash,"
                 "hash,signature,idem_key) VALUES (?,?,?,?,?,?,?,?,?)",
@@ -762,6 +1032,121 @@ class Ledger:
         self._chmod_db()
         return {"seq": seq, "ts": ts, "kind": kind, "contract_id": contract_id,
                 "payload": payload, "prev_hash": prev, "hash": h, "signature": sig}
+
+    def _history_locked(self):
+        """(history, problems, info) derived from the in-chain
+        key_rotation entries. Caller holds the lock (inside a
+        snapshot/transaction for a consistent view). HMAC ledgers
+        have no key history: (None, problems, None)."""
+        rows = self.db.execute(
+            "SELECT * FROM entries WHERE kind=? ORDER BY seq LIMIT ?",
+            (ROTATION_KIND, MAX_ROTATIONS + 1)).fetchall()
+        if self.signer.alg != "ed25519":
+            return None, (["key_rotation entries in a non-Ed25519 ledger"]
+                          if rows else []), None
+        if len(rows) > MAX_ROTATIONS:
+            return None, [f"too many rotations (max {MAX_ROTATIONS})"], None
+        history, problems = _history_from_rotation_entries(
+            [self._row_entry(r) for r in rows],
+            fallback_root=self.signer.pub_b64)
+        if history is None:
+            return None, problems, None
+        vproblems, info = _validate_key_history(
+            history, pinned_public_key=self.signer.pub_b64)
+        return history, problems + vproblems, info
+
+    def key_history(self):
+        """The validated key history: root (original) public key,
+        current public key, and every dual-signed rotation record.
+        Pin the ROOT key out-of-band; verifiers validate the chain
+        from it. Returns None for HMAC ledgers (no public keys, so
+        no rotation — see rotate_key). Raises ValueError if the
+        in-chain rotation records do not validate."""
+        self._check_open()
+        with self._lock, self._snapshot():
+            history, problems, info = self._history_locked()
+        if problems:
+            raise ValueError("key history invalid: "
+                             + "; ".join(problems[:5]))
+        return history
+
+    def rotate_key(self, new_private_key, ts=None):
+        """Rotate the Ed25519 signing key. Seals a key_rotation entry
+        signed by BOTH the current (old) and new keys as the next
+        chain entry; that entry and everything after it are signed
+        by the new key, everything before stays verifiable under the
+        old keys via the key history. This Ledger then signs with
+        the new key — update WITNESR_PRIVATE_KEY (and any sealer,
+        e.g. Scopr's SCOPR_WITNESR_PRIVATE_KEY) to match, and export
+        a fresh tip anchor so verifiers can pin the rotation.
+
+        Refuses: HMAC/public-only/read-only ledgers, rotating to the
+        same or any retired key, and rotating a chain that does not
+        currently verify (rotation must not launder tampering under
+        a fresh key). A stale old key cannot append afterwards.
+        Note the honest limit: if the OLD key was already compromised
+        before rotation, an attacker can fork a rival rotation from
+        it — only a genuine history/anchor reaching the verifier
+        (pin the root, anchor after rotating) distinguishes them."""
+        self._check_open()
+        if self.read_only:
+            raise ValueError("ledger opened read-only")
+        if self.signer.alg != "ed25519" or self.signer.priv is None:
+            raise ValueError(
+                "key rotation requires the current Ed25519 private key "
+                "(HMAC keys are symmetric — there is no public key for "
+                "a verifier to pin a rotation chain to; start a new "
+                "Ed25519 ledger instead)")
+        new_signer = Signer(private_key=new_private_key)
+        if new_signer.pub_b64 == self.signer.pub_b64:
+            raise ValueError("new key is the current key; nothing to rotate")
+        ts = time.time() if ts is None else ts
+        if not isinstance(ts, (int, float)) or isinstance(ts, bool) \
+                or not math.isfinite(ts) or ts <= 0 \
+                or ts > time.time() + MAX_FUTURE_TS:
+            raise ValueError("ts must be a sane Unix timestamp")
+        ts = float(ts)
+        with self._lock, self._snapshot():
+            ok, problems, stats, _, history, info = \
+                self._verify_db_locked()
+            tip_hash = stats["tip_hash"]
+            last_seq = stats["last_seq"] or 0
+        if not ok:
+            raise ValueError("chain invalid, refusing to rotate: "
+                             + "; ".join(problems[:5]))
+        if info is None or info["current"] != self.signer.pub_b64:
+            raise ValueError(
+                "this key is not the ledger's current signing key "
+                "(already rotated?); refusing to rotate")
+        if new_signer.pub_b64 in info["keys"]:
+            raise ValueError(
+                "new key was already used in this ledger's history; "
+                "rotate to a fresh key")
+        rotations = history["rotations"]
+        rec = _make_rotation_record(
+            len(rotations) + 1, self.signer, new_signer,
+            last_seq + 1, ts,
+            rotations[-1]["rotation_hash"] if rotations else GENESIS)
+        body = canonical(rec)
+        if len(body.encode()) > MAX_PAYLOAD_BYTES:
+            raise ValueError("rotation record too large")
+        entry = self._append_entry(
+            ROTATION_KIND, rec, body, None, ts, None,
+            new_signer, self.signer, expected_tip_hash=tip_hash)
+        old_public_key = self.signer.pub_b64
+        self.signer = new_signer
+        self.key = None
+        return {"seq": entry["seq"],
+                "old_public_key": old_public_key,
+                "new_public_key": new_signer.pub_b64,
+                "root_public_key": history["root_public_key"],
+                "rotation_hash": rec["rotation_hash"],
+                "key_history": {"version": 1,
+                                "root_public_key":
+                                    history["root_public_key"],
+                                "current_public_key": new_signer.pub_b64,
+                                "rotations": rotations + [rec]},
+                "entry": entry}
 
     @staticmethod
     def _row_entry(r):
@@ -827,9 +1212,18 @@ class Ledger:
                         or e["contract_id"] == collect_contract):
                     collected.append(e)
                 yield e
+        # Key history first: entries are authenticated under the key
+        # effective at their seq (root before the first rotation,
+        # each successor from its rotation entry onward).
+        history, hproblems, info = self._history_locked()
         ok, problems, stats = _verify_iter(
-            gen(), self.signer, partial=False, max_entries=None)
-        return ok, problems, stats, collected
+            gen(), self.signer, partial=False, max_entries=None,
+            schedule=info["schedule"] if info else None,
+            history=history if info else None,
+            require_rotations=True)
+        problems = hproblems + problems
+        return (ok and not hproblems), problems, stats, collected, \
+            history, info
 
     def entries(self, contract_id=None):
         self._check_open()
@@ -843,7 +1237,8 @@ class Ledger:
         """Anchor material for external pinning: entry count, last
         seq and tip hash from one consistent snapshot. Record these
         somewhere the ledger writer cannot rewrite, then pin them
-        via verify(expected_tip_hash=..., expected_count=...)."""
+        via verify(expected_tip_hash=..., expected_count=...).
+        For a signed, self-verifying version use export_anchor()."""
         self._check_open()
         with self._lock, self._snapshot():
             count = self.db.execute(
@@ -851,17 +1246,30 @@ class Ledger:
             last = self.db.execute(
                 "SELECT seq, hash FROM entries ORDER BY seq DESC "
                 "LIMIT 1").fetchone()
-            ok, _, _, _ = self._verify_db_locked()
+            ok, _, _, _, _, _ = self._verify_db_locked()
             return {"entry_count": count,
                     "last_seq": last[0] if last else None,
                     "tip_hash": last[1] if last else GENESIS,
                     "chain_valid": ok}
 
     def verify(self, entries=None, expected_tip_hash=None,
-               expected_count=None):
+               expected_count=None, anchor=None, previous_anchor=None):
         """Verify the chain. Tail truncation/rollback is undetectable
         from the DB alone — pin expected_tip_hash/expected_count from
-        an earlier export or anchor to catch it."""
+        an earlier export, or pass a signed tip anchor (see
+        export_anchor) stored externally: the anchored tip must
+        still be present in the chain, so rollback/truncation/forking
+        below it fails. Pass the newest anchor you have seen as
+        previous_anchor so a replayed stale anchor is rejected.
+        Historical entries verify under the key history (pin the
+        root public key, or open with any key in the history)."""
+        history = None
+        current_last_seq, hash_at_anchor_seq = None, None
+        hash_at_previous_seq, ts_at_anchor_seq = None, None
+        anchor_seq = anchor.get("last_seq") if isinstance(anchor, dict) \
+            else None
+        previous_seq = previous_anchor.get("last_seq") \
+            if isinstance(previous_anchor, dict) else None
         if entries is None:
             self._check_open()
             try:
@@ -869,16 +1277,53 @@ class Ledger:
                     count = self.db.execute(
                         "SELECT COUNT(*) FROM entries").fetchone()[0]
                     last = self.db.execute(
-                        "SELECT hash FROM entries ORDER BY seq DESC "
+                        "SELECT seq, hash FROM entries ORDER BY seq DESC "
                         "LIMIT 1").fetchone()
-                    ok, problems, _, _ = self._verify_db_locked()
-                tip_hash = last[0] if last else GENESIS
+                    ok, problems, _, _, history, _ = \
+                        self._verify_db_locked()
+                    for seq_want in (anchor_seq, previous_seq):
+                        if isinstance(seq_want, int) \
+                                and not isinstance(seq_want, bool) \
+                                and seq_want >= 1:
+                            row = self.db.execute(
+                                "SELECT hash, ts FROM entries "
+                                "WHERE seq=?", (seq_want,)).fetchone()
+                            if seq_want == anchor_seq:
+                                hash_at_anchor_seq = \
+                                    row[0] if row else None
+                                ts_at_anchor_seq = \
+                                    row[1] if row else None
+                            if seq_want == previous_seq:
+                                hash_at_previous_seq = \
+                                    row[0] if row else None
+                tip_hash = last[1] if last else GENESIS
+                current_last_seq = last[0] if last else None
                 entries = _Counted(count, tip_hash)
             except sqlite3.Error as e:
                 return False, [f"ledger unreadable: {e}"]
         else:
             ok, problems = verify_entries(entries, signer=self.signer,
                                           max_entries=None)  # own DB
+            if isinstance(entries, list):
+                rot = [e for e in entries if isinstance(e, dict)
+                       and e.get("kind") == ROTATION_KIND]
+                if rot and self.signer.alg == "ed25519":
+                    history, _ = _history_from_rotation_entries(rot)
+                elif self.signer.alg == "ed25519":
+                    history = {"version": 1,
+                               "root_public_key": self.signer.pub_b64,
+                               "current_public_key": self.signer.pub_b64,
+                               "rotations": []}
+                for e in entries:
+                    if isinstance(e, dict) and e.get("seq") == anchor_seq:
+                        hash_at_anchor_seq = e.get("hash")
+                        ts_at_anchor_seq = e.get("ts")
+                    if isinstance(e, dict) \
+                            and e.get("seq") == previous_seq:
+                        hash_at_previous_seq = e.get("hash")
+                if entries and isinstance(entries[-1], dict) \
+                        and isinstance(entries[-1].get("seq"), int):
+                    current_last_seq = entries[-1]["seq"]
             entries = _Counted(
                 len(entries) if isinstance(entries, list) else -1,
                 entries[-1].get("hash") if isinstance(entries, list)
@@ -903,7 +1348,68 @@ class Ledger:
             elif entries.count != expected_count:
                 ok = False
                 problems.append("entry count does not match pinned count")
+        if anchor is not None:
+            aproblems = _anchor_problems(
+                anchor, previous_anchor=previous_anchor,
+                key=self.signer.key if self.signer.alg == "hmac-sha256"
+                else None,
+                public_key=self.signer.pub_b64, context_history=history,
+                current_last_seq=current_last_seq,
+                hash_at_anchor_seq=hash_at_anchor_seq,
+                hash_at_previous_seq=hash_at_previous_seq,
+                ts_at_anchor_seq=ts_at_anchor_seq)
+            if aproblems:
+                ok = False
+                problems.extend(aproblems)
+        elif previous_anchor is not None:
+            ok = False
+            problems.append("previous_anchor without anchor")
         return ok, problems
+
+    def export_anchor(self):
+        """Mint a signed tip anchor: {entry_count, last_seq, tip_hash,
+        anchored_at, key history}, signed by the CURRENT key. Store
+        it EXTERNALLY — another system, a counterparty, a public
+        timestamping service, anywhere the ledger writer cannot
+        rewrite — and later check the ledger/pack against it with
+        verify(anchor=...) / verify_pack(..., anchor=...). An anchor
+        kept only beside the DB proves nothing: whoever rolls the
+        DB back can roll the anchor back with it. Refuses to anchor
+        a chain that does not currently verify, and (Ed25519) a
+        stale pre-rotation key. Anchoring an empty ledger is
+        allowed but proves nothing until entries exist."""
+        self._check_open()
+        if self.signer.alg is None or (self.signer.alg == "ed25519"
+                                       and self.signer.priv is None):
+            raise ValueError("no signing key configured (public-key-only?)")
+        with self._lock, self._snapshot():
+            ok, problems, stats, _, history, info = \
+                self._verify_db_locked()
+            if not ok:
+                raise ValueError("chain invalid, refusing to anchor: "
+                                 + "; ".join(problems[:5]))
+            if self.signer.alg == "ed25519" and (
+                    info is None
+                    or info["current"] != self.signer.pub_b64):
+                raise ValueError(
+                    "this key is not the ledger's current signing key "
+                    "(already rotated?); refusing to anchor")
+            anchor = {"anchor_version": 1,
+                      "issuer": "Markovski Systems — Witnesr",
+                      "anchored_at": max(time.time(),
+                                         stats["max_ts"] or 0),
+                      "entry_count": stats["count"],
+                      "last_seq": stats["last_seq"],
+                      "tip_hash": stats["tip_hash"],
+                      "sig_alg": self.signer.alg,
+                      "public_key": self.signer.pub_b64,
+                      "key_history": history
+                      if self.signer.alg == "ed25519" else None,
+                      "key_history_digest": _history_digest(history)
+                      if self.signer.alg == "ed25519" else None}
+            anchor["anchor_signature"] = self.signer.sign(
+                "witnesr-tip-anchor-v1:" + canonical(_anchor_core(anchor)))
+            return anchor
 
     def replay(self, contract_id, verify=True):
         """Timeline for a contract. Verifies the full chain first by
@@ -918,7 +1424,7 @@ class Ledger:
         self._check_open()
         with self._lock, self._snapshot():
             if verify:
-                ok, problems, _, _ = self._verify_db_locked()
+                ok, problems, _, _, _, _ = self._verify_db_locked()
                 if not ok:
                     raise ValueError("chain invalid, refusing to replay: "
                                      + "; ".join(problems[:5]))
@@ -952,13 +1458,26 @@ class Ledger:
             # Flag reflects the FULL chain, not just the exported slice:
             # a slice can look clean while the ledger around it is cut.
             # Streamed: only the exported slice is held in memory.
-            ok, _, stats, entries = self._verify_db_locked(
-                collect_contract=contract_id)
+            ok, _, stats, entries, history, info = \
+                self._verify_db_locked(collect_contract=contract_id)
+            rotated = bool(history and history.get("rotations"))
+            if rotated and info is not None and (
+                    self.signer.alg != "ed25519"
+                    or self.signer.priv is None
+                    or info["current"] != self.signer.pub_b64):
+                # A pack spanning rotations is signed by the CURRENT
+                # key and carries the key history; a stale/public
+                # key must not mint one.
+                raise ValueError(
+                    "exporting a rotated ledger requires the current "
+                    "Ed25519 private key")
             # A clock that jumped backwards after the newest append
             # must not mint a pack that fails its own
             # exported_at-predates-entries check.
             exported_at = max(time.time(), stats["max_ts"] or 0)
-            pack = {"pack_version": 3,
+            # Pack v4 (with key history) only once rotated; v3
+            # otherwise, byte-for-byte the pre-rotation format.
+            pack = {"pack_version": 4 if rotated else 3,
                     "issuer": "Markovski Systems — Witnesr",
                     "exported_at": exported_at, "contract_id": contract_id,
                     "sig_alg": self.signer.alg,
@@ -970,8 +1489,11 @@ class Ledger:
                     "tip_hash": entries[-1]["hash"] if entries else GENESIS,
                     "entries_digest": _entries_digest(entries),
                     "chain_valid_at_export": ok}
+            if rotated:
+                pack["key_history"] = history
             pack["pack_signature"] = self.signer.sign(
-                "witnesr-pack-v3:" + canonical(_pack_core(pack)))
+                f"witnesr-pack-v{pack['pack_version']}:"
+                + canonical(_pack_core(pack)))
             return pack
 
 def _entries_digest(entries):
@@ -987,8 +1509,13 @@ def _pack_core(pack):
             "chain_valid_at_export", "contract_id", "tip_hash",
             "entry_count", "first_seq", "last_seq", "sig_alg",
             "public_key"]
-    if pack.get("pack_version") == 3:
+    if pack.get("pack_version") in (3, 4):
         keys.append("entries_digest")
+    if pack.get("pack_version") == 4:
+        # The key history is inside the signed core: swapping in a
+        # rival history breaks the pack signature even before the
+        # rotation chain itself is validated.
+        keys.append("key_history")
     return {k: pack.get(k) for k in keys}
 
 def _as_signer(key, signer, public_key):
@@ -1004,7 +1531,16 @@ def _as_signer(key, signer, public_key):
 _HEX = set("0123456789abcdef")
 
 def verify_entries(entries, key=None, partial=False, signer=None,
-                   public_key=None, max_entries=MAX_ENTRIES):
+                   public_key=None, max_entries=MAX_ENTRIES,
+                   key_history=None):
+    """Verify entries under one key, or — when the ledger has
+    rotated — under its key history: pin the ROOT public key (or
+    supply any key in the history) and each entry is checked under
+    the key effective at its seq. key_history is required for a
+    partial slice spanning a rotation (the rotation entries
+    themselves are not in a per-contract slice); a full entry list
+    carries its rotation entries and the history is derived and
+    validated from them."""
     try:
         signer = _as_signer(key, signer, public_key)
     except Exception as e:
@@ -1015,16 +1551,61 @@ def verify_entries(entries, key=None, partial=False, signer=None,
         return False, ["entries must be a list"]
     if max_entries is not None and len(entries) > max_entries:
         return False, [f"too many entries (max {max_entries})"]
+    if key_history is not None:
+        if signer.alg != "ed25519":
+            return False, ["key history verification requires an "
+                           "Ed25519 public key (pin the root key)"]
+        problems, info = _validate_key_history(
+            key_history, pinned_public_key=signer.pub_b64)
+        if problems:
+            return False, problems
+        ok, problems, _ = _verify_iter(
+            entries, signer, partial, max_entries,
+            schedule=info["schedule"], history=key_history,
+            require_rotations=not partial)
+        return ok, problems
+    rot = [e for e in entries if isinstance(e, dict)
+           and e.get("kind") == ROTATION_KIND]
+    if rot:
+        if signer.alg != "ed25519":
+            return False, ["key_rotation entries in a non-Ed25519 ledger"]
+        history, hproblems = _history_from_rotation_entries(rot)
+        if history is None:
+            return False, hproblems
+        vproblems, info = _validate_key_history(
+            history, pinned_public_key=signer.pub_b64)
+        if hproblems or vproblems:
+            return False, hproblems + vproblems
+        ok, problems, _ = _verify_iter(
+            entries, signer, partial, max_entries,
+            schedule=info["schedule"], history=history,
+            require_rotations=not partial)
+        return ok, problems
     ok, problems, _ = _verify_iter(entries, signer, partial, max_entries)
     return ok, problems
 
-def _verify_iter(entries, signer, partial=False, max_entries=MAX_ENTRIES):
+def _verify_iter(entries, signer, partial=False, max_entries=MAX_ENTRIES,
+                 schedule=None, history=None, require_rotations=False):
     """Streaming core of verify_entries: one entry at a time, so
     verifying a large ledger is O(1) memory. Returns
-    (ok, problems, {count, last_seq, tip_hash, max_ts})."""
+    (ok, problems, {count, last_seq, tip_hash, max_ts}). With a key
+    schedule, each entry is authenticated under the key effective at
+    its seq, and key_rotation entries must match the history record
+    for their seq exactly; require_rotations (full chains/packs)
+    additionally demands every history rotation be present in the
+    stream — a history claiming a rotation the entries do not
+    contain is a skipped/truncated rotation."""
     problems, prev_hash, prev_seq, max_ts = [], GENESIS, 0, None
     count, last_seq, tip_hash = 0, None, GENESIS
     now = time.time()
+    rot_by_seq = {}
+    if isinstance(history, dict) and isinstance(
+            history.get("rotations"), list):
+        rot_by_seq = {r["effective_from_seq"]: r
+                      for r in history["rotations"]
+                      if isinstance(r, dict)
+                      and isinstance(r.get("effective_from_seq"), int)}
+    seen_rotations = set()
     for e in entries:
         count += 1
         if max_entries is not None and count > max_entries:
@@ -1081,9 +1662,20 @@ def _verify_iter(entries, signer, partial=False, max_entries=MAX_ENTRIES):
             if not isinstance(e["hash"], str) or \
                     not hmac.compare_digest(h, e["hash"]):
                 problems.append(f"hash mismatch at seq {seq} (tampered?)")
-            if not signer.verify_sig(e["hash"], e["signature"]):
+            entry_signer = _signer_for_seq(schedule, seq) \
+                if schedule else signer
+            if not entry_signer.verify_sig(e["hash"], e["signature"]):
                 problems.append(
                     f"bad signature at seq {seq} (wrong key or forged)")
+            if e["kind"] == ROTATION_KIND:
+                rec = rot_by_seq.get(seq)
+                if rec is None or e["payload"] != rec \
+                        or e["contract_id"] is not None:
+                    problems.append(
+                        f"key_rotation entry at seq {seq} does not match "
+                        "the key history (forged/skipped rotation?)")
+                else:
+                    seen_rotations.add(seq)
             prev_hash, prev_seq = e["hash"], seq
             if isinstance(ts, (int, float)) and not isinstance(ts, bool) \
                     and math.isfinite(ts):
@@ -1096,26 +1688,39 @@ def _verify_iter(entries, signer, partial=False, max_entries=MAX_ENTRIES):
             # already certainly invalid.
             problems.append("too many problems; verification stopped early")
             break
+    if require_rotations and rot_by_seq:
+        missing = sorted(set(rot_by_seq) - seen_rotations)
+        if missing:
+            problems.append(
+                "key history rotation(s) at seq "
+                + ", ".join(str(s) for s in missing)
+                + " missing from entries (skipped/truncated rotation?)")
     return (not problems), problems, {
         "count": count, "last_seq": last_seq, "tip_hash": tip_hash,
         "max_ts": max_ts}
 
 def verify_pack(pack, key=None, public_key=None, expected_tip_hash=None,
-                min_last_seq=None):
+                min_last_seq=None, anchor=None, previous_anchor=None):
     """Verify with public_key (Ed25519, preferred), pack's embedded public
     key if none given, or legacy HMAC key. NOTE: an embedded public key
     proves internal consistency, not identity — pin the issuer's real
-    public key out-of-band for cross-owner trust. A stale/rolled-back
+    public key out-of-band for cross-owner trust. For a rotated ledger
+    (pack v4, carrying the key history) pin the ROOT/original public
+    key: the dual-signed rotation chain is validated from it and each
+    entry checked under the key effective at its seq. A stale/rolled-back
     pack still verifies on its own; pin expected_tip_hash or
-    min_last_seq from a fresher anchor to reject replays of old packs.
+    min_last_seq, or pass a signed tip anchor (stored externally;
+    previous_anchor rejects replayed stale anchors) to reject replays
+    of old packs. Legacy v2/v3 packs verify exactly as before.
     Never raises on malformed input: returns (False, problems)."""
     if not isinstance(pack, dict):
         return False, ["pack must be an object"]
     version = pack.get("pack_version")
     if not isinstance(version, int) or isinstance(version, bool) \
-            or version not in (2, 3):
+            or version not in (2, 3, 4):
         return False, [f"unsupported pack_version {version!r}"]
-    expected_fields = PACK_FIELDS_V3 if version == 3 else PACK_FIELDS
+    expected_fields = {2: PACK_FIELDS, 3: PACK_FIELDS_V3,
+                       4: PACK_FIELDS_V4}[version]
     if set(pack) != expected_fields:
         return False, ["pack has missing/extra fields"]
     entries = pack["entries"]
@@ -1152,7 +1757,7 @@ def verify_pack(pack, key=None, public_key=None, expected_tip_hash=None,
         if v is not None and (not isinstance(v, int)
                               or isinstance(v, bool) or v < 1):
             problems.append(f"bad {f}")
-    for f in ("tip_hash", "entries_digest") if version == 3 \
+    for f in ("tip_hash", "entries_digest") if version in (3, 4) \
             else ("tip_hash",):
         v = pack[f]
         if not isinstance(v, str) or len(v) != 64 \
@@ -1192,6 +1797,8 @@ def verify_pack(pack, key=None, public_key=None, expected_tip_hash=None,
         # spliced. Full v2 packs are chain-bound and still accepted.
         problems.append("legacy v2 partial pack cannot be verified "
                         "against splicing; re-export as v3")
+    if version == 4 and pack["sig_alg"] != "ed25519":
+        problems.append("pack v4 (key history) requires ed25519")
     if problems:
         return False, problems
     try:
@@ -1207,12 +1814,47 @@ def verify_pack(pack, key=None, public_key=None, expected_tip_hash=None,
         return False, [f"bad verification key: {e}"]
     if signer.alg is None:
         return False, ["no key or public_key supplied"]
-    if public_key is not None and pack.get("public_key") \
-            and not hmac.compare_digest(signer.pub_b64,
-                                        str(pack["public_key"])):
-        return False, ["pack public_key does not match pinned public key"]
-    ok, problems = verify_entries(
-        entries, signer=signer, partial=pack.get("contract_id") is not None)
+    history, pack_signer = None, signer
+    if version == 4:
+        # Validate the rotation chain from the pinned root (any key
+        # in the history may be pinned; root is the stable choice).
+        # With no pin, the embedded history root is the trust start —
+        # internal consistency only, exactly like an embedded key.
+        history = pack["key_history"]
+        hproblems, info = _validate_key_history(
+            history,
+            pinned_public_key=signer.pub_b64
+            if signer.alg == "ed25519" else None)
+        if signer.alg != "ed25519":
+            hproblems.append("pack v4 requires an Ed25519 public key "
+                             "(pin the root key)")
+        if info is not None and info["current"] != pack["public_key"]:
+            hproblems.append("pack public_key is not the key history's "
+                             "current key")
+        if hproblems:
+            return False, hproblems
+        if not history["rotations"]:
+            return False, ["pack v4 without any rotation; "
+                           "re-export (unrotated packs are v3)"]
+        pack_signer = Signer(public_key=info["current"])
+        ok, problems = verify_entries(
+            entries, signer=signer,
+            partial=pack.get("contract_id") is not None,
+            key_history=history)
+    else:
+        if public_key is not None and pack.get("public_key") \
+                and not hmac.compare_digest(signer.pub_b64,
+                                            str(pack["public_key"])):
+            return False, ["pack public_key does not match pinned "
+                           "public key"]
+        if pack["sig_alg"] == "ed25519" and pack.get("public_key"):
+            history = {"version": 1,
+                       "root_public_key": pack["public_key"],
+                       "current_public_key": pack["public_key"],
+                       "rotations": []}
+        ok, problems = verify_entries(
+            entries, signer=signer,
+            partial=pack.get("contract_id") is not None)
     tip = entries[-1].get("hash", "") if entries and isinstance(entries[-1], dict) else (GENESIS if not entries else "")
     if not hmac.compare_digest(str(tip), str(pack.get("tip_hash", ""))):
         ok = False; problems.append("tip_hash mismatch (entries added/removed)")
@@ -1224,7 +1866,7 @@ def verify_pack(pack, key=None, public_key=None, expected_tip_hash=None,
             not isinstance(pack.get("last_seq"), int)
             or pack["last_seq"] < min_last_seq):
         ok = False; problems.append("pack is older than pinned min_last_seq")
-    if version == 3 and not hmac.compare_digest(
+    if version in (3, 4) and not hmac.compare_digest(
             _entries_digest(entries), str(pack.get("entries_digest", ""))):
         ok = False; problems.append("entries_digest mismatch (spliced entries)")
     if pack.get("contract_id") is not None and any(
@@ -1246,8 +1888,284 @@ def verify_pack(pack, key=None, public_key=None, expected_tip_hash=None,
         core_msg = canonical(_pack_core(pack))
     except Exception:
         return False, problems + ["malformed pack metadata"]
-    if version == 3:
-        core_msg = "witnesr-pack-v3:" + core_msg
-    if not signer.verify_sig(core_msg, pack.get("pack_signature", "")):
+    if version in (3, 4):
+        core_msg = f"witnesr-pack-v{version}:" + core_msg
+    if not pack_signer.verify_sig(core_msg, pack.get("pack_signature", "")):
         ok = False; problems.append("pack signature invalid")
+    if anchor is not None:
+        anchor_seq = anchor.get("last_seq") \
+            if isinstance(anchor, dict) else None
+        previous_seq = previous_anchor.get("last_seq") \
+            if isinstance(previous_anchor, dict) else None
+        hash_at_anchor_seq = hash_at_previous_seq = None
+        ts_at_anchor_seq = None
+        for e in entries:
+            if isinstance(e, dict) and e.get("seq") == anchor_seq:
+                hash_at_anchor_seq = e.get("hash")
+                ts_at_anchor_seq = e.get("ts")
+            if isinstance(e, dict) and e.get("seq") == previous_seq:
+                hash_at_previous_seq = e.get("hash")
+        aproblems = _anchor_problems(
+            anchor, previous_anchor=previous_anchor,
+            key=key if signer.alg == "hmac-sha256" else None,
+            public_key=signer.pub_b64, context_history=history,
+            current_last_seq=pack.get("last_seq"),
+            hash_at_anchor_seq=hash_at_anchor_seq,
+            partial=pack.get("contract_id") is not None,
+            hash_at_previous_seq=hash_at_previous_seq,
+            ts_at_anchor_seq=ts_at_anchor_seq)
+        if aproblems:
+            ok = False
+            problems.extend(aproblems)
+    elif previous_anchor is not None:
+        ok = False
+        problems.append("previous_anchor without anchor")
     return ok, problems
+
+# --- signed tip anchors: external anti-rollback checkpoints ---
+def _anchor_core(anchor):
+    return {k: anchor.get(k) for k in sorted(ANCHOR_FIELDS
+                                            - {"anchor_signature"})}
+
+def verify_anchor(anchor, key=None, public_key=None, min_last_seq=None,
+                  previous_anchor=None):
+    """Verify a signed tip anchor on its own: structure, key history
+    (pin the ROOT public key; any key in the anchor's history may be
+    pinned), and the current-at-anchor-time key's signature. With no
+    pin, the embedded history proves internal consistency only, not
+    identity. previous_anchor enforces monotonicity: an anchor older
+    than the newest one already seen (a replayed stale anchor) is
+    rejected, as is a same-seq anchor with a different tip (fork).
+    Checking a ledger/pack AGAINST an anchor is Ledger.verify(
+    anchor=...) / verify_pack(..., anchor=...). Never raises."""
+    return _verify_anchor(anchor, key=key, public_key=public_key,
+                          min_last_seq=min_last_seq,
+                          previous_anchor=previous_anchor)
+
+def _verify_anchor(anchor, key=None, public_key=None, min_last_seq=None,
+                   previous_anchor=None, context_history=None):
+    if not isinstance(anchor, dict) or set(anchor) != ANCHOR_FIELDS:
+        return False, ["anchor has missing/extra fields"]
+    if anchor["anchor_version"] != 1 \
+            or isinstance(anchor["anchor_version"], bool):
+        return False, [f"unsupported anchor_version "
+                       f"{anchor['anchor_version']!r}"]
+    if key is not None and public_key is not None:
+        return False, ["supply only one of key/public_key"]
+    if min_last_seq is not None and (
+            not isinstance(min_last_seq, int)
+            or isinstance(min_last_seq, bool) or min_last_seq < 0):
+        return False, ["min_last_seq must be a non-negative int"]
+    problems = []
+    if not isinstance(anchor["issuer"], str) or not anchor["issuer"] \
+            or len(anchor["issuer"]) > 128 or _bad_text(anchor["issuer"]):
+        problems.append("bad issuer")
+    if not isinstance(anchor["anchored_at"], (int, float)) \
+            or isinstance(anchor["anchored_at"], bool) \
+            or not math.isfinite(anchor["anchored_at"]) \
+            or anchor["anchored_at"] <= 0 \
+            or anchor["anchored_at"] > time.time() + MAX_FUTURE_TS:
+        problems.append("bad/future anchored_at")
+    count, last_seq = anchor["entry_count"], anchor["last_seq"]
+    if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+        problems.append("bad entry_count")
+    elif count == 0:
+        if last_seq is not None:
+            problems.append("empty anchor with last_seq set")
+        if anchor["tip_hash"] != GENESIS:
+            problems.append("empty anchor tip_hash is not genesis")
+    elif last_seq != count:
+        # Anchors cover the full ledger, whose seqs are contiguous
+        # from 1: count and last_seq are the same number.
+        problems.append("anchor entry_count/last_seq inconsistent")
+    if not isinstance(anchor["tip_hash"], str) \
+            or len(anchor["tip_hash"]) != 64 \
+            or any(c not in _HEX for c in anchor["tip_hash"]):
+        problems.append("bad tip_hash format")
+    signer = None
+    if anchor["sig_alg"] == "ed25519":
+        if key is not None:
+            problems.append("ed25519 anchor verified with an HMAC key")
+        history = anchor["key_history"]
+        hproblems, info = _validate_key_history(history)
+        problems.extend(hproblems)
+        if info is not None:
+            if info["current"] != anchor["public_key"]:
+                problems.append("anchor public_key is not the key "
+                                "history's current key")
+            try:
+                digest = _history_digest(history)
+            except Exception:
+                digest = None
+            if digest is None or not isinstance(
+                    anchor["key_history_digest"], str) \
+                    or not hmac.compare_digest(
+                        digest, anchor["key_history_digest"]):
+                problems.append("key_history_digest mismatch")
+            if public_key is not None and public_key not in info["keys"]:
+                # A pin from AFTER this anchor (e.g. the current key,
+                # anchor predates rotation) is still sound when the
+                # ledger/pack history being checked extends this
+                # anchor's history and contains the pin.
+                ctx_keys = []
+                if isinstance(context_history, dict):
+                    ctx_keys = [context_history.get("root_public_key")] + [
+                        r.get("new_public_key") for r in
+                        context_history.get("rotations") or []
+                        if isinstance(r, dict)]
+                if not (public_key in ctx_keys
+                        and _histories_compatible(history, context_history)):
+                    problems.append(
+                        "pinned public key is not in the anchor's key "
+                        "history (pin the root/original key)")
+            signer = Signer(public_key=info["current"]) \
+                if _valid_pubkey(info["current"]) else None
+    elif anchor["sig_alg"] == "hmac-sha256":
+        if public_key is not None:
+            problems.append("hmac anchor verified with a public key")
+        if anchor["public_key"] is not None \
+                or anchor["key_history"] is not None \
+                or anchor["key_history_digest"] is not None:
+            problems.append("hmac anchor carrying public-key material")
+        if key is None:
+            problems.append("no key supplied for hmac anchor")
+        else:
+            try:
+                signer = Signer(key=key)
+            except Exception as e:
+                problems.append(f"bad verification key: {e}")
+    else:
+        problems.append("unknown sig_alg")
+    if signer is not None:
+        try:
+            msg = "witnesr-tip-anchor-v1:" + canonical(_anchor_core(anchor))
+        except Exception:
+            msg = None
+        if msg is None or not signer.verify_sig(
+                msg, anchor["anchor_signature"]):
+            problems.append("anchor signature invalid")
+    if min_last_seq is not None and isinstance(last_seq, int) \
+            and last_seq < min_last_seq:
+        problems.append("anchor is older than pinned min_last_seq "
+                        "(stale/replayed anchor?)")
+    if previous_anchor is not None:
+        pok, pproblems = _verify_anchor(
+            previous_anchor, key=key, public_key=public_key,
+            context_history=context_history)
+        if not pok:
+            problems.append("previous anchor invalid: "
+                            + "; ".join(pproblems[:3]))
+        else:
+            seq = last_seq if isinstance(last_seq, int) else 0
+            prev_seq = previous_anchor.get("last_seq")
+            prev_seq = prev_seq if isinstance(prev_seq, int) else 0
+            if seq < prev_seq:
+                problems.append(
+                    "anchor is older than the previous anchor "
+                    "(stale/replayed anchor?)")
+            elif seq == prev_seq and seq > 0 and \
+                    anchor["tip_hash"] != previous_anchor["tip_hash"]:
+                problems.append(
+                    "anchor conflicts with previous anchor at the "
+                    "same seq (forked ledger?)")
+            # Time must not run backwards either: a backdated fresh
+            # anchor (re-signed by a compromised/current key) would
+            # otherwise let a fork claim it was checkpointed before
+            # the genuine anchor the verifier already holds.
+            if isinstance(anchor["anchored_at"], (int, float)) \
+                    and isinstance(previous_anchor.get("anchored_at"),
+                                   (int, float)) \
+                    and anchor["anchored_at"] \
+                    < previous_anchor["anchored_at"] - MAX_FUTURE_TS:
+                problems.append(
+                    "anchor anchored_at predates the previous anchor "
+                    "(backdated anchor?)")
+            if anchor["sig_alg"] == "ed25519" \
+                    and previous_anchor.get("sig_alg") == "ed25519" \
+                    and not _histories_compatible(
+                        anchor["key_history"],
+                        previous_anchor["key_history"]):
+                problems.append(
+                    "anchor key history diverges from previous anchor "
+                    "(forked rotation history?)")
+    return (not problems), problems
+
+def _anchor_problems(anchor, previous_anchor=None, key=None,
+                     public_key=None, context_history=None,
+                     current_last_seq=None, hash_at_anchor_seq=None,
+                     partial=False, hash_at_previous_seq=None,
+                     ts_at_anchor_seq=None):
+    """Validate an anchor, then check the anchored tip is still
+    present in the chain/pack being verified: appending since the
+    anchor is fine, but a shorter chain (rollback/truncation), a
+    different hash at the anchored seq (fork/rewrite), or a key
+    history diverging from the anchor's all fail. The PREVIOUS
+    anchor's tip must be present too: it is the checkpoint the
+    verifier already trusts, and a forked chain carrying a fresh
+    anchor minted by a compromised current key must not pass just
+    because the fresh anchor is newer. anchored_at must not predate
+    the anchored entry itself."""
+    ok, problems = _verify_anchor(
+        anchor, key=key, public_key=public_key,
+        previous_anchor=previous_anchor, context_history=context_history)
+    if not ok:
+        return problems
+    if anchor["sig_alg"] == "ed25519" and context_history is not None \
+            and not _histories_compatible(anchor["key_history"],
+                                          context_history):
+        problems.append("key history diverges from the anchor's "
+                        "(forked rotation history?)")
+    if previous_anchor is not None \
+            and previous_anchor.get("last_seq") is not None:
+        if hash_at_previous_seq is not None:
+            if not isinstance(hash_at_previous_seq, str) \
+                    or not hmac.compare_digest(
+                        hash_at_previous_seq,
+                        previous_anchor["tip_hash"]):
+                problems.append(
+                    "hash at previous anchored seq does not match the "
+                    "previous anchor (rolled back and rewritten / "
+                    "forked below the previous anchor?)")
+        elif partial:
+            problems.append(
+                "pack does not contain the previous anchored seq; "
+                "verify a full pack against these anchors")
+        elif not isinstance(current_last_seq, int) \
+                or current_last_seq < previous_anchor["last_seq"]:
+            problems.append(
+                "chain ends before the previous anchored tip "
+                "(truncated/rolled back below the previous anchor?)")
+        else:
+            problems.append(
+                "previous anchored seq missing from chain "
+                "(truncated/rolled back?)")
+    anchor_seq = anchor["last_seq"]
+    if anchor_seq is None:
+        return problems  # empty anchor: nothing to roll back below
+    if isinstance(ts_at_anchor_seq, (int, float)) \
+            and not isinstance(ts_at_anchor_seq, bool) \
+            and isinstance(anchor["anchored_at"], (int, float)) \
+            and anchor["anchored_at"] < ts_at_anchor_seq - MAX_FUTURE_TS:
+        problems.append(
+            "anchored_at predates the anchored entry "
+            "(backdated anchor?)")
+    if hash_at_anchor_seq is not None:
+        if not isinstance(hash_at_anchor_seq, str) \
+                or not hmac.compare_digest(hash_at_anchor_seq,
+                                           anchor["tip_hash"]):
+            problems.append(
+                "hash at anchored seq does not match the anchor "
+                "(rolled back and rewritten / forked?)")
+    elif partial:
+        problems.append(
+            "pack does not contain the anchored seq; verify a full "
+            "pack against this anchor")
+    elif not isinstance(current_last_seq, int) \
+            or current_last_seq < anchor_seq:
+        problems.append(
+            "chain ends before the anchored tip "
+            "(truncated/rolled back below the anchor?)")
+    else:
+        problems.append("anchored seq missing from chain "
+                        "(truncated/rolled back?)")
+    return problems

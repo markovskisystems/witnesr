@@ -1,5 +1,33 @@
 # Changelog
 
+## Suite v4.7 — 2027-01-02
+
+Witnesr key rotation + external tip anchoring (rollback detection),
+Tripwr Witnesr chain-break signals, framing-safe. 431->483 tests.
+
+## Unreleased — key rotation + signed tip anchoring (local, not published)
+
+Ed25519 key rotation: `Ledger.rotate_key()` / CLI `rotate-key` seals
+a dual-signed (old + new key) `key_rotation` entry in-chain — no
+schema change, existing ledgers untouched; historical entries verify
+under the key effective at their seq, stale old keys cannot append /
+export / anchor, forged/unsigned/skipped/out-of-order/key-reusing
+rotations rejected, reserved kind cannot be hand-appended. Verifiers
+pin the root/original public key and validate the rotation chain.
+Evidence packs exported after rotation are pack v4 carrying the key
+history inside the signed core (unrotated ledgers still export v3;
+v2/v3 packs verify as before). HMAC ledgers cannot rotate (no public
+key to pin) but can anchor. Signed tip anchors:
+`Ledger.export_anchor()` / CLI `anchor` + `verify-anchor`, checked
+via `verify(anchor=...)` / `verify_pack(..., anchor=...)` / CLI
+`--anchor` — rollback/truncation/fork below the anchored tip and
+diverging key histories detected, pre-rotation anchors stay valid
+after rotation, `previous_anchor` / `--previous-anchor` rejects
+replayed stale anchors, requires the previous tip to still be
+present in the chain/pack (fork + fresh anchor from a compromised
+current key fails), and rejects backdated `anchored_at`. Anchors must be stored externally. 95 -> 121
+tests.
+
 ## Suite v4.6 — 2027-01-02
 
 FP calibration 0.63%->0.045%, low-and-slow colluding detection,
