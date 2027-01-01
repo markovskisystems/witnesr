@@ -24,6 +24,12 @@ hash-chained, Ed25519-signed ledger that neither side can rewrite afterwards.
   the **public key only**; a tampered pack fails.
 - **Cross-owner records** — both owners get the same sealed record, and
   neither can forge the other's copy: verification needs no secret.
+- **Scopr auto-sealing** — run Scopr with `SCOPR_WITNESR_DB` +
+  `SCOPR_WITNESR_PRIVATE_KEY` and every verdict, issued receipt, and
+  claim conflict stop seals itself here, queued durably in Scopr's
+  database and retried if this ledger is briefly unavailable. No
+  manual append step; see the
+  [Scopr quickstart](https://github.com/markovskisystems/scopr/blob/main/QUICKSTART.md).
 
 ## Quickstart
 
@@ -72,7 +78,10 @@ packs must be re-exported).
   `verify-pack --expected-tip/--min-last-seq`) from an earlier export
   or external anchor to catch it. `verify-pack` refuses to run
   unpinned unless `--allow-embedded-key` is passed.
-- No PDF packs, no Scopr auto-ingestion, no anchoring yet.
+- No PDF packs, no anchoring yet. (Scopr auto-sealing into Witnesr
+  is built — see above; claim-conflict entries carry no contract_id,
+  so per-contract packs hold verdicts + receipts, full packs also
+  hold conflict stops.)
 
 ## Licence
 

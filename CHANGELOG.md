@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — Scopr auto-sealing, 2027-01-02
+
+Local, awaiting approval, not published. Scopr can now seal every
+verdict, issued receipt, and claim conflict stop into Witnesr
+automatically (SCOPR_WITNESR_DB + signing key on the Scopr server;
+durable queue + retry + idempotency keys on the Scopr side). No
+Witnesr code change; README honest-limits updated (auto-ingestion
+no longer listed as missing).
+
 ## Suite v4.4 — 2027-01-01
 
 1-hour adversarial marathon: gerund intent, claim/revoke race,
