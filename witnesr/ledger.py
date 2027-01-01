@@ -108,12 +108,24 @@ def _check_payload(obj, depth=0):
     if depth > MAX_PAYLOAD_DEPTH:
         raise ValueError("payload nested too deeply")
     if isinstance(obj, dict):
+        seen_nfc = set()
         for k, v in obj.items():
             if not isinstance(k, str):
                 raise ValueError("payload keys must be strings")
-            if k == "__proto__" or _bad_text(k):
-                # __proto__: prototype pollution in JS pack consumers.
+            if k in ("__proto__", "constructor", "prototype") \
+                    or _bad_text(k):
+                # Prototype pollution in JS pack consumers that merge
+                # payloads (constructor.prototype is the same attack
+                # as __proto__ through a merge).
                 raise ValueError("payload key not allowed")
+            # NFC/NFD spellings of one key are two keys to JSON but
+            # one key to a human/JS-normalising reader: a sealed
+            # {"é":1, "e\u0301":2} reads as either value.
+            nfc = unicodedata.normalize("NFC", k)
+            if nfc in seen_nfc:
+                raise ValueError(
+                    "payload keys collide after NFC normalisation")
+            seen_nfc.add(nfc)
             _check_payload(v, depth + 1)
     elif isinstance(obj, (list, tuple)):
         for v in obj:
@@ -390,6 +402,17 @@ class Ledger:
                                   timeout=10)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA busy_timeout=10000")
+        # Refuse a foreign DB BEFORE journal_mode=WAL rewrites its
+        # header and drops -wal/-shm sidecars into it: opening the
+        # wrong file must be a clean refusal, not a mutation of
+        # someone else's database. (Full validation still runs in
+        # _setup_schema; this is the no-touch pre-check.)
+        _objs = self._schema_objects()
+        if _objs and not any(t == "table" and n == "entries"
+                             for t, n, _ in _objs):
+            self.db.close()
+            raise ValueError(
+                "not a witnesr ledger (no entries table)")
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")  # fsync on commit
         self.db.execute("PRAGMA secure_delete=ON")  # zero deleted pages
@@ -628,7 +651,9 @@ class Ledger:
                     try:
                         d["payload"] = _strict_json_loads(stored_body) \
                             if isinstance(stored_body, str) else None
-                    except (ValueError, TypeError):
+                    except (ValueError, TypeError, RecursionError):
+                        # Deeply nested stored payload: clean refusal
+                        # below, not a RecursionError crash.
                         d["payload"] = None
                     d.pop("idem_key", None)
                     # Compare canonical forms, not Python equality:

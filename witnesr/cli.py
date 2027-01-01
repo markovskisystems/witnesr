@@ -25,9 +25,19 @@ def _strict_json(text):
 def _clean(s):
     """Neutralise terminal escapes / newlines in paths and error
     text before printing (a crafted filename must not repaint the
-    operator's terminal or forge log lines)."""
-    return "".join(ch if 0x20 <= ord(ch) != 0x7f else f"\\x{ord(ch):02x}"
-                   for ch in str(s))
+    operator's terminal or forge log lines). C1 controls and
+    bidi/format characters count too: U+202E in a filename visually
+    reverses the rest of the line ("file\\u202egnp.exe")."""
+    import unicodedata
+    out = []
+    for ch in str(s):
+        o = ord(ch)
+        if o < 0x20 or 0x7f <= o <= 0x9f \
+                or unicodedata.category(ch) in ("Cf", "Cc", "Cs"):
+            out.append(f"\\u{o:04x}" if o > 0xff else f"\\x{o:02x}")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 def _keys():
     priv = os.environ.get("WITNESR_PRIVATE_KEY") or None
@@ -168,7 +178,7 @@ def _run(args):
             pack, key=None if public_key is not None else key,
             public_key=public_key, expected_tip_hash=args.expected_tip,
             min_last_seq=args.min_last_seq)
-        print("PACK VALID" if ok else "PACK INVALID: " + "; ".join(problems))
+        print("PACK VALID" if ok else "PACK INVALID: " + "; ".join(_clean(x) for x in problems))
         return 0 if ok else 1
     read_only = args.cmd in ("verify", "replay", "export", "tip")
     _check_db_path(args.db, must_exist=read_only)
@@ -181,7 +191,7 @@ def _run(args):
             print(f"ledger ready at {_clean(args.db)} "
                   f"({len(entries)} entries)")
             if not ok:
-                print("CHAIN INVALID: " + "; ".join(problems[:5]),
+                print("CHAIN INVALID: " + "; ".join(_clean(x) for x in problems[:5]),
                       file=sys.stderr)
                 return 1
         elif args.cmd == "append":
@@ -199,7 +209,7 @@ def _run(args):
                 entries, expected_tip_hash=args.expected_tip,
                 expected_count=args.expected_count)
             print(f"CHAIN VALID ({len(entries)} entries)" if ok
-                  else "CHAIN INVALID: " + "; ".join(problems[:10]))
+                  else "CHAIN INVALID: " + "; ".join(_clean(x) for x in problems[:10]))
             return 0 if ok else 1
         elif args.cmd == "tip":
             tip = led.tip()
