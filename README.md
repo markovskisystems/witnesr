@@ -1,6 +1,6 @@
 # Witnesr — the evidence layer of the Agent Referee
 
-**Markovski Systems · Suite v4.0**
+**Markovski Systems · Suite v4.6**
 
 [![tests](https://github.com/markovskisystems/witnesr/actions/workflows/tests.yml/badge.svg)](https://github.com/markovskisystems/witnesr/actions/workflows/tests.yml)
 
