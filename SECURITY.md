@@ -10,10 +10,15 @@
   proves internal consistency only; an attacker can re-sign a fake pack
   with their own keypair, and only a pinned key catches that.
 - Threat model: an attacker with DB write access but not the private
-  key cannot alter, delete, reorder, truncate, or forge entries without
-  verification failing (adversarial tests cover each). An attacker with
-  the private key can forge until rotation. External anchoring /
-  trusted timestamping not built yet.
+  key cannot alter, delete (mid-chain), reorder, or forge entries
+  without verification failing (adversarial tests cover each).
+  Tail truncation / rollback and replay of a stale pack are NOT
+  detectable from the ledger alone: pin the tip hash / entry count
+  (`expected_tip_hash`, `min_last_seq`, CLI `--expected-tip`) from an
+  earlier export or external anchor. An attacker with the private key
+  can forge until rotation. External anchoring / trusted
+  timestamping not built yet. Small-order Ed25519 public keys and
+  non-canonical base64 signatures are rejected.
 - Guards: 64 KiB payload cap, kind/contract length caps, sane-timestamp
   check, idempotency keys against duplicate appends, atomic appends
   under concurrency, DB file chmod 600, fsync on commit

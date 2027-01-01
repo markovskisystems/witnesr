@@ -1,5 +1,24 @@
 # Changelog
 
+## Suite v4.3 — 2027-01-01
+
+20-minute adversarial marathon: Witnesr total-forgery (zero key)
+closed, pack v3 signed digest; Scopr intent/path canonicalisation,
+body cap, rate-limiter fail-open, SDK redirect secret leak, weak-key
+startup refusal; Tripwr out-of-order evasion, identity normalisation,
+stale-event revoke. 141->221 tests.
+
+## Unreleased — adversarial marathon 2027-01-01 (local, not published)
+
+Pack format v3: signed entries digest (partial-pack splicing closed),
+domain-separated pack signature, strict pack/entry field and type
+checks, small-order Ed25519 public keys and non-canonical base64
+rejected, int-ts chain poisoning fixed, replay/idempotent-replay
+verify before returning, concurrent reader/writer and multi-process
+init races fixed, CLI pins its own public key for verify-pack,
+strict JSON (duplicate keys/NaN rejected), atomic symlink-safe
+export, pinned-tip anti-rollback checks. 41 tests.
+
 ## Suite v4.2 — 2027-01-01
 
 Full-suite adversarial test (round 8): framing variants closed

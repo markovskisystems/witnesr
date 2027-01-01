@@ -52,8 +52,9 @@ and watches verification fail.
 
 SQLite storage. Ed25519 via `cryptography`; HMAC-SHA256 fallback
 (stdlib only, `WITNESR_KEY`) for environments without it — symmetric,
-so weaker for cross-owner use. Pack format v2 (v1 HMAC packs must be
-re-exported).
+so weaker for cross-owner use. Pack format v3 (entry list bound by a
+signed digest; legacy v2 full packs still verify, v2 per-contract
+packs must be re-exported).
 
 ## Honest limits
 
@@ -64,6 +65,10 @@ re-exported).
 - Private key compromise = forgery until rotation (rotation not built).
 - The ledger proves records weren't altered after sealing; it cannot prove
   an event that was never appended happened.
+- Tail truncation / rollback (deleting the newest entries, or replaying
+  an old pack) is undetectable from the ledger alone — pin the tip hash
+  (`verify(expected_tip_hash=…)`, `verify-pack --expected-tip`) from an
+  earlier export or external anchor to catch it.
 - No PDF packs, no Scopr auto-ingestion, no anchoring yet.
 
 ## Licence
