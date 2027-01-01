@@ -1,5 +1,28 @@
 # Changelog
 
+## Suite v4.4 — 2027-01-01
+
+1-hour adversarial marathon: gerund intent, claim/revoke race,
+probe-spec disclosure, framing variants, syslog formats, Witnesr
+duplicate-key VALID, missing-DB VALID, quickstart env/port race.
+221->389 tests.
+
+## Unreleased — Witnesr-only adversarial marathon 2027-01-01 (local, not published)
+
+Duplicate-key/BLOB DB payload parser differentials closed; CLI
+verify/replay/export/tip open read-only and refuse missing ledgers
+(missing DB no longer "verifies"); verify-pack requires a pinned key
+and reads only capped regular files (FIFO/device no longer hang);
+export refuses to overwrite the DB/hardlinks and exits nonzero on an
+invalid chain; exact DB schema validation (triggers/views/foreign
+DBs/index-SQL smuggling refused, checked on open and append);
+wrong-key append refusal; cumulative timestamp walk-back closed;
+idempotency compared canonically and replay verifies the full chain;
+replay(None) all-contracts leak closed; NFC identifiers; payload
+bidi/__proto__ rejection; empty/wrong-type/both-env credentials fail
+closed; small-order check ~3x faster and verification problem cap
+(verify DoS); `tip` anchoring command + CLI pins. 41 -> 76 tests.
+
 ## Suite v4.3 — 2027-01-01
 
 20-minute adversarial marathon: Witnesr total-forgery (zero key)

@@ -40,6 +40,7 @@ witnesr --db witnesr.db verify
 witnesr --db witnesr.db replay job-1
 witnesr --db witnesr.db export --contract-id job-1
 witnesr verify-pack evidence-pack.json --public-key '<public key>'
+witnesr --db witnesr.db tip   # anchor material: pin tip_hash + entry_count
 ```
 
 Full Agent Referee tour (Scopr claims → 409 `stop_and_ask` →
@@ -67,8 +68,10 @@ packs must be re-exported).
   an event that was never appended happened.
 - Tail truncation / rollback (deleting the newest entries, or replaying
   an old pack) is undetectable from the ledger alone — pin the tip hash
-  (`verify(expected_tip_hash=…)`, `verify-pack --expected-tip`) from an
-  earlier export or external anchor to catch it.
+  and count (`witnesr tip`, `verify(expected_tip_hash=…)`,
+  `verify-pack --expected-tip/--min-last-seq`) from an earlier export
+  or external anchor to catch it. `verify-pack` refuses to run
+  unpinned unless `--allow-embedded-key` is passed.
 - No PDF packs, no Scopr auto-ingestion, no anchoring yet.
 
 ## Licence

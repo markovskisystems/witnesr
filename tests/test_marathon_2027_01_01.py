@@ -184,7 +184,8 @@ class Marathon(unittest.TestCase):
 
     def test_cli_hardening(self):
         env = dict(os.environ, WITNESR_PRIVATE_KEY=self.priv,
-                   PYTHONPATH=os.path.join(os.path.dirname(__file__), ".."))
+                   PYTHONPATH=os.path.join(os.path.dirname(__file__), "..")
+                   + os.pathsep + os.environ.get("PYTHONPATH", ""))
         def cli(*args):
             r = subprocess.run([sys.executable, "-m", "witnesr.cli", *args],
                                capture_output=True, text=True, env=env,

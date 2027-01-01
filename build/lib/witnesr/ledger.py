@@ -1,0 +1,1097 @@
+"""Witnesr — hash-chained, signed verdict ledger.
+
+Each entry: hash = SHA256(prev_hash + canonical JSON of
+{seq, ts, kind, contract_id, payload}).
+
+Signing modes:
+- Ed25519 (preferred): private key signs, anyone verifies with the PUBLIC
+  key only — true cross-owner neutrality. Needs `cryptography`.
+  Keys are base64 raw 32-byte. Env: WITNESR_PRIVATE_KEY.
+- HMAC-SHA256 (legacy/fallback, stdlib only): symmetric; whoever holds
+  the key can forge. Env: WITNESR_KEY.
+
+Tampering with any entry breaks its hash, its signature, and every
+subsequent prev_hash link. Tail truncation / rollback of the DB alone
+is NOT detectable without an external anchor (pinned tip hash / count);
+see Ledger.verify(expected_tip_hash=...) and verify_pack(...).
+"""
+import base64, hashlib, hmac, json, math, os, sqlite3, stat, threading
+import time, unicodedata
+from urllib.parse import quote as _urlquote
+
+GENESIS = "0" * 64
+MAX_PAYLOAD_BYTES = 64 * 1024
+MAX_KIND_LEN = 64
+MAX_CONTRACT_LEN = 128
+MAX_FUTURE_TS = 300  # seconds of clock skew tolerated
+MAX_IDEM_LEN = 128
+MAX_PAYLOAD_DEPTH = 32
+MAX_ENTRIES = 100_000  # verify-side cap: unbounded packs are a CPU DoS
+ENTRY_FIELDS = {"seq", "ts", "kind", "contract_id", "payload",
+                "prev_hash", "hash", "signature"}
+PACK_FIELDS = {"pack_version", "issuer", "exported_at", "contract_id",
+               "sig_alg", "public_key", "entry_count", "first_seq",
+               "last_seq", "entries", "tip_hash",
+               "chain_valid_at_export", "pack_signature"}
+PACK_FIELDS_V3 = PACK_FIELDS | {"entries_digest"}
+
+def canonical(obj) -> str:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False, allow_nan=False)
+
+def entry_hash(prev_hash, seq, ts, kind, contract_id, payload) -> str:
+    # ts is stored in a REAL column: int ts hashed as "123" but read
+    # back as 123.0, so an int-ts append used to poison its own chain.
+    # Normalise to float here so append/verify/DB round-trip agree.
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+        ts = float(ts)
+    body = canonical({"seq": seq, "ts": ts, "kind": kind,
+                      "contract_id": contract_id, "payload": payload})
+    return hashlib.sha256((prev_hash + body).encode()).hexdigest()
+
+# --- text validation: controls / bidi / zero-width / surrogates ---
+_FORMAT_CHARS = frozenset(
+    (0x00ad, 0x061c, 0x180e, 0x200b, 0x200c, 0x200d, 0x200e, 0x200f,
+     0x2028, 0x2029, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2060,
+     0xfeff) + tuple(range(0x2066, 0x2070)) + tuple(range(0xfff0, 0xfff9)))
+
+def _bad_text(s):
+    for ch in s:
+        o = ord(ch)
+        if o < 0x20 or 0x7f <= o <= 0x9f or 0xd800 <= o <= 0xdfff \
+                or o in _FORMAT_CHARS:
+            return True
+    return False
+
+def _bad_payload_text(s):
+    # Payload string values may contain ordinary whitespace (\t\n\r)
+    # but never terminal escapes, bidi/format spoofing, or surrogates.
+    for ch in s:
+        o = ord(ch)
+        if (o < 0x20 and ch not in "\t\n\r") or 0x7f <= o <= 0x9f \
+                or 0xd800 <= o <= 0xdfff or o in _FORMAT_CHARS:
+            return True
+    return False
+
+def _check_text(name, value, max_len, allow_none=False):
+    if value is None and allow_none:
+        return
+    # Leading/trailing whitespace makes " job" a different contract
+    # from "job" to the filter but the same to a human reader.
+    if not isinstance(value, str) or not value.strip() \
+            or value != value.strip() \
+            or len(value) > max_len or _bad_text(value):
+        raise ValueError(
+            f"{name} must be a short non-empty string without "
+            "control/format characters or surrounding whitespace")
+
+def _norm_text(name, value, max_len, allow_none=False):
+    """Validate + NFC-normalise an identifier. Without this, the NFC
+    and NFD spellings of one contract_id are different contracts to
+    replay/export filtering but identical to a human."""
+    _check_text(name, value, max_len, allow_none=allow_none)
+    if value is None:
+        return None
+    value = unicodedata.normalize("NFC", value)
+    _check_text(name, value, max_len)
+    return value
+
+def _check_payload(obj, depth=0):
+    if depth > MAX_PAYLOAD_DEPTH:
+        raise ValueError("payload nested too deeply")
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if not isinstance(k, str):
+                raise ValueError("payload keys must be strings")
+            if k == "__proto__" or _bad_text(k):
+                # __proto__: prototype pollution in JS pack consumers.
+                raise ValueError("payload key not allowed")
+            _check_payload(v, depth + 1)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            _check_payload(v, depth + 1)
+    elif isinstance(obj, str):
+        if _bad_payload_text(obj):
+            raise ValueError(
+                "payload string contains control/format characters")
+
+def _strict_json_loads(text):
+    """Parse stored JSON rejecting duplicate keys / NaN / Infinity:
+    a DB payload '{"r":"FALSE","r":"VERIFIED"}' must not verify
+    under last-key-wins while a first-key-wins reader sees FALSE."""
+    def no_dupes(pairs):
+        obj = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError("duplicate JSON key")
+            obj[k] = v
+        return obj
+    def no_const(c):
+        raise ValueError("non-JSON constant")
+    return json.loads(text, object_pairs_hook=no_dupes,
+                      parse_constant=no_const)
+
+# --- Ed25519 helpers (optional dependency) ---
+_ED_CACHE = []
+def _ed():
+    if not _ED_CACHE:
+        try:
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+                Ed25519PrivateKey, Ed25519PublicKey)
+            from cryptography.hazmat.primitives import serialization
+            _ED_CACHE.append((Ed25519PrivateKey, Ed25519PublicKey,
+                              serialization))
+        except ImportError:
+            _ED_CACHE.append(None)
+    return _ED_CACHE[0]
+
+def generate_keypair():
+    """Return (private_key_b64, public_key_b64) raw Ed25519 keys."""
+    ed = _ed()
+    if not ed:
+        raise RuntimeError("Ed25519 needs the `cryptography` package")
+    Priv, _, ser = ed
+    priv = Priv.generate()
+    raw_priv = priv.private_bytes(ser.Encoding.Raw, ser.PrivateFormat.Raw,
+                                  ser.NoEncryption())
+    raw_pub = priv.public_key().public_bytes(ser.Encoding.Raw,
+                                             ser.PublicFormat.Raw)
+    return (base64.b64encode(raw_priv).decode(),
+            base64.b64encode(raw_pub).decode())
+
+def _b64d(s):
+    return base64.b64decode(s, validate=True)
+
+def _b64d_canonical(s):
+    """Strict base64: pad-bit variants of the same bytes are rejected
+    (signature/key malleability — two encodings, one credential)."""
+    if not isinstance(s, str):
+        raise ValueError("expected base64 string")
+    raw = _b64d(s)
+    if base64.b64encode(raw).decode() != s:
+        raise ValueError("non-canonical base64")
+    return raw
+
+# Small-order Ed25519 points: with A of small order (e.g. the all-zero
+# encoding) the verification equation can be satisfied by a forged
+# signature (zero signature + grinding the message) without any key.
+# Reject any public key / R component whose order divides the cofactor.
+_P = 2 ** 255 - 19
+_D = (-121665 * pow(121666, _P - 2, _P)) % _P
+_L = 2 ** 252 + 27742317777372353535851937790883648493
+
+# The 8 points whose order divides the cofactor have exactly these
+# y-coordinates (identity 1, order-2 -1, order-4 0, order-8 pair).
+# Checking y against this set plus one Legendre symbol (on-curve?)
+# replaces ~8 modular exponentiations of affine point arithmetic
+# (~1.6 ms/signature — a 100k-entry pack took minutes to reject)
+# with one. Equivalence with the [8]P == identity definition is
+# regression-tested against the slow computation.
+_SMALL_ORDER_Y = frozenset((
+    0, 1, _P - 1,
+    2707385501144840649318225287225658788936804267575313519463743609750303402022,
+    55188659117513257062467267217118295137698188065244968500265048394206261417927))
+
+def _is_small_order(raw: bytes) -> bool:
+    """True if raw is a small-order point OR not a valid point
+    encoding at all (non-canonical y, off-curve, negative zero)."""
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) != 32:
+        return True
+    y = int.from_bytes(raw, "little") & ((1 << 255) - 1)
+    if y >= _P or y in _SMALL_ORDER_Y:
+        return True
+    y2 = y * y % _P
+    denom = (_D * y2 + 1) % _P
+    if denom == 0:
+        return True
+    x2 = (y2 - 1) * pow(denom, _P - 2, _P) % _P
+    # On-curve iff x2 is a quadratic residue (x2 == 0 only at y = +-1,
+    # already excluded above).
+    return pow(x2, (_P - 1) // 2, _P) != 1
+
+class Signer:
+    """Ed25519 if private_key given, else HMAC with key.
+    Exactly one credential: silently ignoring a second one (e.g.
+    private_key=A, public_key=B) is key confusion, not convenience."""
+    def __init__(self, key=None, private_key=None, public_key=None):
+        given = [n for n, v in (("key", key), ("private_key", private_key),
+                                ("public_key", public_key)) if v is not None]
+        if len(given) > 1:
+            raise ValueError(
+                f"supply only one of key/private_key/public_key, got {given}")
+        self.alg = None; self.key = None; self.priv = None; self.pub_b64 = None
+        self._pub_obj = None
+        if private_key is not None:
+            if not private_key:
+                raise ValueError("empty private_key")  # never silently keyless
+            ed = _ed()
+            if not ed:
+                raise RuntimeError("Ed25519 needs the `cryptography` package")
+            Priv, _, ser = ed
+            raw = _b64d_canonical(private_key) \
+                if isinstance(private_key, str) else private_key
+            if not isinstance(raw, (bytes, bytearray)) or len(raw) != 32:
+                raise ValueError("Ed25519 private key must be 32 raw bytes (base64)")
+            if not any(raw):
+                raise ValueError("Ed25519 private key is all zeros (known key)")
+            self.priv = Priv.from_private_bytes(bytes(raw))
+            self.pub_b64 = base64.b64encode(self.priv.public_key().public_bytes(
+                ser.Encoding.Raw, ser.PublicFormat.Raw)).decode()
+            self.alg = "ed25519"
+        elif public_key is not None:
+            if not public_key:
+                raise ValueError("empty public_key")
+            raw = _b64d_canonical(public_key) \
+                if isinstance(public_key, str) else public_key
+            if not isinstance(raw, (bytes, bytearray)) or len(raw) != 32:
+                raise ValueError("Ed25519 public key must be 32 raw bytes (base64)")
+            if _is_small_order(bytes(raw)):
+                raise ValueError("Ed25519 public key is a small-order point")
+            self.pub_b64 = base64.b64encode(bytes(raw)).decode()
+            self.alg = "ed25519"
+        elif key is not None:
+            # No str() coercion: key=12345678 must not become a key.
+            if isinstance(key, str):
+                self.key = key.encode()
+            elif isinstance(key, (bytes, bytearray)):
+                self.key = bytes(key)
+            else:
+                raise ValueError("HMAC key must be str or bytes")
+            if len(self.key) < 8 or not any(self.key):
+                raise ValueError("HMAC key too short (min 8 chars)")
+            self.alg = "hmac-sha256"
+
+    def sign(self, msg: str) -> str:
+        if self.alg == "ed25519":
+            if self.priv is None:
+                raise ValueError("public-key-only signer cannot sign")
+            return "ed25519:" + base64.b64encode(
+                self.priv.sign(msg.encode())).decode()
+        if self.alg != "hmac-sha256":
+            raise ValueError("no signing key configured")
+        return hmac.new(self.key, msg.encode(), hashlib.sha256).hexdigest()
+
+    def verify_sig(self, msg: str, sig) -> bool:
+        if not isinstance(sig, str) or len(sig) > 128:
+            return False
+        try:
+            if sig.startswith("ed25519:"):
+                if self.alg != "ed25519" or not self.pub_b64:
+                    return False
+                raw_sig = _b64d_canonical(sig[8:])
+                if len(raw_sig) != 64 or _is_small_order(raw_sig[:32]):
+                    return False
+                s_val = int.from_bytes(raw_sig[32:], "little")
+                if s_val == 0 or s_val >= _L:
+                    return False
+                if self._pub_obj is None:
+                    ed = _ed()
+                    if not ed:
+                        return False
+                    _, Pub, _ = ed
+                    self._pub_obj = Pub.from_public_bytes(
+                        _b64d(self.pub_b64))
+                self._pub_obj.verify(raw_sig, msg.encode())
+                return True
+            if self.alg != "hmac-sha256":
+                return False
+            expect = hmac.new(self.key, msg.encode(), hashlib.sha256).hexdigest()
+            return hmac.compare_digest(expect, sig)
+        except Exception:
+            return False
+
+def sign(key: bytes, h: str) -> str:  # legacy helper
+    return hmac.new(key, h.encode(), hashlib.sha256).hexdigest()
+
+class Ledger:
+    # Exact schema a witnesr DB must have. Anything else (extra
+    # tables/views/triggers, a view named entries, a non-unique
+    # idx_idem, wrong column types) means this is not a ledger we
+    # may silently adopt: a planted AFTER INSERT trigger otherwise
+    # rewrites every entry the issuer appends, and a foreign DB
+    # would gain an entries table it never asked for.
+    _COLS = [("seq", "INTEGER", 1), ("ts", "REAL", 0), ("kind", "TEXT", 0),
+             ("contract_id", "TEXT", 0), ("payload", "TEXT", 0),
+             ("prev_hash", "TEXT", 0), ("hash", "TEXT", 0),
+             ("signature", "TEXT", 0), ("idem_key", "TEXT", 0)]
+
+    def __init__(self, db_path, key=None, private_key=None, public_key=None,
+                 read_only=False):
+        if not isinstance(db_path, (str, os.PathLike)) or not str(db_path):
+            # "" is sqlite's temporary DB and None became a file
+            # literally named "None": both verify as empty/valid.
+            raise ValueError("db_path must be a non-empty path")
+        self.db_path = os.fspath(db_path)
+        if isinstance(self.db_path, bytes):
+            raise ValueError("db_path must be a text path")
+        self.read_only = bool(read_only)
+        if self.read_only and self.db_path == ":memory:":
+            raise ValueError("read_only ledger needs a real file")
+        if private_key is None and key is None and public_key is None:
+            private_key = os.environ.get("WITNESR_PRIVATE_KEY") or None
+            env_key = os.environ.get("WITNESR_KEY") or None
+            if private_key and env_key:
+                # Same exactly-one-credential rule as Signer: silently
+                # preferring one env key over the other is confusion.
+                raise ValueError(
+                    "both WITNESR_PRIVATE_KEY and WITNESR_KEY are set; "
+                    "unset one")
+            if not private_key:
+                if not env_key:
+                    raise ValueError(
+                        "WITNESR_PRIVATE_KEY or WITNESR_KEY env var (or key=) required")
+                key = env_key
+        self.signer = Signer(key=key, private_key=private_key,
+                             public_key=public_key)
+        self.key = self.signer.key  # legacy attr, never logged
+        # One shared sqlite connection: every access (reads too) must
+        # hold this lock or concurrent readers hit InterfaceError /
+        # IndexError from interleaved cursors on the same connection.
+        self._lock = threading.RLock()
+        self._pid = os.getpid()
+        self._closed = False
+        if self.read_only:
+            # Verification must not create/modify the ledger: a
+            # missing or zero-byte DB used to "verify" as an empty
+            # valid chain after Ledger() created the schema in it.
+            st = os.stat(self.db_path)  # FileNotFoundError propagates
+            if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+                raise ValueError("ledger file missing or empty")
+            uri = "file:" + _urlquote(os.path.abspath(self.db_path)) \
+                + "?mode=ro"
+            self.db = sqlite3.connect(uri, uri=True,
+                                      check_same_thread=False, timeout=10)
+            self.db.row_factory = sqlite3.Row
+            self.db.execute("PRAGMA busy_timeout=10000")
+            self._validate_schema(allow_legacy=True)
+            return
+        # Pre-create 0600 so the DB is never briefly world-readable
+        # between sqlite creating it (umask) and our chmod.
+        if self.db_path != ":memory:":
+            for suffix in ("-wal", "-shm", "-journal"):
+                if os.path.islink(self.db_path + suffix):
+                    raise ValueError(
+                        f"refusing symlinked ledger sidecar {suffix}")
+            try:
+                fd = os.open(self.db_path,
+                             os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                os.close(fd)
+            except FileExistsError:
+                pass
+        self.db = sqlite3.connect(self.db_path, check_same_thread=False,
+                                  timeout=10)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA busy_timeout=10000")
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=FULL")  # fsync on commit
+        self.db.execute("PRAGMA secure_delete=ON")  # zero deleted pages
+        # Schema setup races when several processes open a fresh DB at
+        # once (duplicate-column / database-locked): serialise the DDL
+        # under BEGIN IMMEDIATE and retry transient lock errors.
+        for attempt in range(50):
+            try:
+                self.db.execute("BEGIN IMMEDIATE")
+                self._setup_schema()
+                self.db.commit()
+                break
+            except sqlite3.OperationalError as e:
+                try:
+                    self.db.rollback()
+                except sqlite3.Error:
+                    pass
+                msg = str(e).lower()
+                if attempt == 49 or not any(
+                        s in msg for s in ("locked", "duplicate column",
+                                           "already exists")):
+                    raise
+                time.sleep(0.05)
+            except BaseException:
+                try:
+                    self.db.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
+        self._chmod_db()
+
+    def _schema_objects(self):
+        return [(r[0], r[1], r[2]) for r in self.db.execute(
+            "SELECT type, name, tbl_name FROM sqlite_master "
+            "WHERE name NOT LIKE 'sqlite_%'")]
+
+    def _validate_schema(self, allow_legacy=False):
+        objs = self._schema_objects()
+        unexpected = [f"{t} {n}" for t, n, tbl in objs
+                      if not (t == "table" and n == "entries")
+                      and not (t == "index" and tbl == "entries"
+                               and n in ("idx_idem", "idx_entries_ts"))]
+        if unexpected:
+            raise ValueError(
+                "not a witnesr ledger (unexpected schema objects: "
+                + ", ".join(sorted(unexpected)) + ")")
+        if not any(t == "table" and n == "entries" for t, n, _ in objs):
+            raise ValueError("not a witnesr ledger (no entries table)")
+        cols = [(r[1], (r[2] or "").upper(), r[5]) for r in
+                self.db.execute("PRAGMA table_info(entries)")]
+        want = self._COLS if not allow_legacy else None
+        if cols != self._COLS and not (
+                allow_legacy and cols == self._COLS[:-1]):
+            raise ValueError("not a witnesr ledger (entries columns differ)")
+        # Column names/types alone do not pin the schema: a CHECK,
+        # UNIQUE(kind), COLLATE NOCASE or generated column smuggled
+        # into the CREATE TABLE would pass table_info yet change
+        # append/filter semantics. Whitelist the exact SQL (fresh
+        # and pre-idempotency-migrated forms).
+        def norm(sql):
+            return " ".join((sql or "").split()).rstrip(";").lower()
+        table_sql = norm(self.db.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' "
+            "AND name='entries'").fetchone()[0])
+        cols_sql = ("seq integer primary key, ts real, kind text, "
+                    "contract_id text, payload text, prev_hash text, "
+                    "hash text, signature text")
+        if table_sql not in (
+                f"create table entries( {cols_sql}, idem_key text)",
+                f"create table entries({cols_sql}, idem_key text)",
+                f"create table entries( {cols_sql} , idem_key text)",
+                f"create table entries({cols_sql} , idem_key text)"):
+            raise ValueError("not a witnesr ledger (entries table SQL differs)")
+        xcols = [(r[1], (r[2] or "").upper(), r[5]) for r in
+                 self.db.execute("PRAGMA table_xinfo(entries)")]
+        if xcols != cols:
+            raise ValueError("not a witnesr ledger (hidden/generated columns)")
+        idx = {r[1]: r for r in self.db.execute("PRAGMA index_list(entries)")}
+        if set(idx) - {"idx_idem", "idx_entries_ts"}:
+            raise ValueError("not a witnesr ledger (unexpected indexes)")
+        if "idx_idem" in idx:
+            r = idx["idx_idem"]
+            # index_list: seq,name,unique,origin,partial
+            cols_idx = [c[2] for c in
+                        self.db.execute("PRAGMA index_info(idx_idem)")]
+            if not r[2] or cols_idx != ["idem_key"]:
+                raise ValueError(
+                    "idx_idem is not the unique idempotency index")
+        elif not allow_legacy:
+            raise ValueError("idx_idem index missing")
+        if "idx_entries_ts" in idx:
+            cols_idx = [c[2] for c in
+                        self.db.execute("PRAGMA index_info(idx_entries_ts)")]
+            if cols_idx != ["ts"]:
+                raise ValueError("idx_entries_ts is not a ts index")
+        elif not allow_legacy:
+            raise ValueError("idx_entries_ts index missing")
+        # Index SQL too: idx_idem ... (idem_key COLLATE NOCASE) has
+        # the right column list but different uniqueness semantics.
+        index_sql = {r[0]: norm(r[1]) for r in self.db.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type='index'")}
+        if "idx_idem" in index_sql and index_sql["idx_idem"] != (
+                "create unique index idx_idem on entries(idem_key) "
+                "where idem_key is not null"):
+            raise ValueError("idx_idem SQL differs")
+        if "idx_entries_ts" in index_sql and index_sql["idx_entries_ts"] != \
+                "create index idx_entries_ts on entries(ts)":
+            raise ValueError("idx_entries_ts SQL differs")
+
+    def _setup_schema(self):
+        objs = self._schema_objects()
+        if objs:
+            # Existing DB: validate before touching anything. A
+            # pre-idempotency ledger (8 columns, no index) migrates.
+            cols = [(r[1], (r[2] or "").upper(), r[5]) for r in
+                    self.db.execute("PRAGMA table_info(entries)")] \
+                if any(n == "entries" for _, n, _ in objs) else []
+            if cols == self._COLS[:-1] and len(objs) == 1:
+                self.db.execute(
+                    "ALTER TABLE entries ADD COLUMN idem_key TEXT")
+                self.db.execute(
+                    "CREATE UNIQUE INDEX idx_idem ON entries(idem_key) "
+                    "WHERE idem_key IS NOT NULL")
+            # Ledgers predating the ts index (max-ts walk-back check
+            # must not be a full scan per append) gain it on open.
+            names = {n for _, n, _ in objs}
+            if "idx_entries_ts" not in names and \
+                    any(n == "entries" for _, n, _ in objs):
+                self.db.execute(
+                    "CREATE INDEX idx_entries_ts ON entries(ts)")
+            if "idx_idem" not in names and cols == self._COLS:
+                # Dropped index heals only if no duplicate idem keys
+                # were inserted while it was gone (creation fails).
+                self.db.execute(
+                    "CREATE UNIQUE INDEX idx_idem ON entries(idem_key) "
+                    "WHERE idem_key IS NOT NULL")
+            self._validate_schema()
+            return
+        self.db.execute("""CREATE TABLE entries(
+            seq INTEGER PRIMARY KEY, ts REAL, kind TEXT,
+            contract_id TEXT, payload TEXT, prev_hash TEXT,
+            hash TEXT, signature TEXT, idem_key TEXT)""")
+        self.db.execute(
+            "CREATE UNIQUE INDEX idx_idem "
+            "ON entries(idem_key) WHERE idem_key IS NOT NULL")
+        self.db.execute("CREATE INDEX idx_entries_ts ON entries(ts)")
+
+    def _chmod_db(self):
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.chmod(self.db_path + suffix, 0o600)
+            except OSError:
+                pass
+
+    def _check_open(self):
+        if self._closed:
+            raise ValueError("ledger is closed")
+        if os.getpid() != self._pid:
+            raise RuntimeError(
+                "ledger used after fork; reopen it in the child process")
+
+    def close(self):
+        if os.getpid() != self._pid:
+            self._closed = True  # child's copy; never touch the DB
+            return
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                if not self.read_only:
+                    # Fold the WAL back into the DB file so copying
+                    # the .db alone cannot lose/roll back entries.
+                    self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+            self.db.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    @property
+    def public_key(self):
+        return self.signer.pub_b64
+
+    def append(self, kind, payload, contract_id=None, ts=None,
+               idempotency_key=None):
+        self._check_open()
+        if self.read_only:
+            raise ValueError("ledger opened read-only")
+        if self.signer.alg is None or (self.signer.alg == "ed25519"
+                                       and self.signer.priv is None):
+            raise ValueError("no signing key configured (public-key-only?)")
+        if not isinstance(payload, dict):
+            raise TypeError("payload must be a JSON object (dict)")
+        kind = _norm_text("kind", kind, MAX_KIND_LEN)
+        contract_id = _norm_text("contract_id", contract_id,
+                                 MAX_CONTRACT_LEN, allow_none=True)
+        _check_payload(payload)
+        if idempotency_key is not None:
+            idempotency_key = _norm_text("idempotency_key",
+                                         idempotency_key, MAX_IDEM_LEN)
+        try:
+            body = canonical(payload)  # raises on NaN / non-JSON types
+            body_bytes = body.encode()  # lone surrogates raise here
+        except (ValueError, TypeError, UnicodeEncodeError) as e:
+            raise ValueError(f"payload is not valid JSON data: {e}") from e
+        if len(body_bytes) > MAX_PAYLOAD_BYTES:
+            raise ValueError(f"payload too large (max {MAX_PAYLOAD_BYTES} bytes)")
+        # Normalise through JSON: tuples become lists etc., so the
+        # hashed/stored/returned/idempotency-compared forms all agree
+        # (a tuple payload used to fail its own idempotent replay).
+        payload = json.loads(body)
+        ts = time.time() if ts is None else ts
+        if not isinstance(ts, (int, float)) or isinstance(ts, bool) \
+                or not math.isfinite(ts) or ts <= 0 \
+                or ts > time.time() + MAX_FUTURE_TS:
+            raise ValueError("ts must be a sane Unix timestamp")
+        ts = float(ts)
+        with self._lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            # A trigger planted after open must be caught here, not
+            # only at open time.
+            self._validate_schema()
+            if idempotency_key is not None:
+                row = self.db.execute(
+                    "SELECT * FROM entries WHERE idem_key=?",
+                    (idempotency_key,)).fetchone()
+                if row:  # replay of same append: return original, no dup
+                    d = dict(row)
+                    stored_body = d["payload"]
+                    try:
+                        d["payload"] = _strict_json_loads(stored_body) \
+                            if isinstance(stored_body, str) else None
+                    except (ValueError, TypeError):
+                        d["payload"] = None
+                    d.pop("idem_key", None)
+                    # Compare canonical forms, not Python equality:
+                    # {"x":1} == {"x":True} == {"x":1.0} in Python
+                    # but they are different sealed records.
+                    if (d["kind"] != kind or stored_body != body
+                            or d["contract_id"] != contract_id):
+                        raise ValueError(
+                            "idempotency_key already used for a different entry")
+                    # Never hand back an original from a broken chain
+                    # as if sealed (predecessor deleted, entry moved):
+                    # verify the whole snapshot inside this write txn.
+                    ok, problems = verify_entries(
+                        self._entries_locked(), signer=self.signer,
+                        max_entries=None)
+                    if not ok:
+                        raise ValueError(
+                            "existing entry for idempotency_key fails "
+                            "verification (ledger tampered?): "
+                            + "; ".join(problems[:3]))
+                    return d
+            row = self.db.execute(
+                "SELECT seq, hash, signature FROM entries "
+                "ORDER BY seq DESC LIMIT 1").fetchone()
+            if row:
+                # Refuse to extend a chain whose tip this key did not
+                # sign: wrong-key appends used to pollute the ledger
+                # with entries no verifier of either key accepts.
+                if not isinstance(row["seq"], int) \
+                        or not isinstance(row["hash"], str) \
+                        or not self.signer.verify_sig(row["hash"],
+                                                      row["signature"]):
+                    raise ValueError(
+                        "ledger tip does not verify under this signing "
+                        "key (wrong key or tampered tip); refusing to append")
+            max_ts = self.db.execute(
+                "SELECT MAX(ts) FROM entries").fetchone()[0]
+            if max_ts is not None:
+                if not isinstance(max_ts, (int, float)):
+                    raise ValueError("ledger contains a non-numeric ts")
+                # Against the maximum ts ever sealed, not just the
+                # previous entry: 299s-back-per-entry otherwise walks
+                # the chain arbitrarily far into the past.
+                if ts < max_ts - MAX_FUTURE_TS:
+                    raise ValueError(
+                        "ts goes backwards beyond clock-skew tolerance")
+            changes_before = self.db.total_changes
+            seq = (row["seq"] + 1) if row else 1
+            prev = row["hash"] if row else GENESIS
+            h = entry_hash(prev, seq, ts, kind, contract_id, payload)
+            sig = self.signer.sign(h)
+            self.db.execute(
+                "INSERT INTO entries(seq,ts,kind,contract_id,payload,prev_hash,"
+                "hash,signature,idem_key) VALUES (?,?,?,?,?,?,?,?,?)",
+                (seq, ts, kind, contract_id, body, prev, h, sig,
+                 idempotency_key))
+            # Read back inside the transaction: a planted trigger (or
+            # any storage-layer surprise) must not let append report
+            # a sealed entry that is not what was actually stored,
+            # and must not delete other rows as a side effect.
+            stored = self.db.execute(
+                "SELECT * FROM entries WHERE seq=?", (seq,)).fetchone()
+            # Exactly one row may change: a trigger updating/deleting
+            # other rows increments total_changes beyond our insert.
+            if stored is None \
+                    or self.db.total_changes != changes_before + 1 or \
+                    (stored["ts"], stored["kind"], stored["contract_id"],
+                     stored["payload"], stored["prev_hash"],
+                     stored["hash"], stored["signature"],
+                     stored["idem_key"]) != \
+                    (ts, kind, contract_id, body, prev, h, sig,
+                     idempotency_key):
+                raise ValueError(
+                    "stored entry does not match appended entry "
+                    "(trigger or storage tampering?); rolled back")
+        self._chmod_db()
+        return {"seq": seq, "ts": ts, "kind": kind, "contract_id": contract_id,
+                "payload": payload, "prev_hash": prev, "hash": h, "signature": sig}
+
+    def _entries_locked(self, contract_id=None):
+        q, args = "SELECT * FROM entries", ()
+        if contract_id is not None:
+            q += " WHERE contract_id=?"; args = (contract_id,)
+        q += " ORDER BY seq"
+        out = []
+        for r in self.db.execute(q, args):
+            d = dict(r); d.pop("idem_key", None)
+            # Payload must be TEXT holding strict JSON. A BLOB copy,
+            # duplicate keys, or NaN are parser differentials, not
+            # the sealed record, even if one parser reads them alike.
+            if isinstance(d["payload"], str):
+                try:
+                    d["payload"] = _strict_json_loads(d["payload"])
+                except (ValueError, TypeError, RecursionError):
+                    d["payload"] = {"__unparseable__": True}
+            else:
+                d["payload"] = {"__unparseable__": True}
+            out.append(d)
+        return out
+
+    def entries(self, contract_id=None):
+        self._check_open()
+        if contract_id is not None:
+            contract_id = _norm_text("contract_id", contract_id,
+                                     MAX_CONTRACT_LEN)
+        with self._lock:
+            return self._entries_locked(contract_id)
+
+    def tip(self):
+        """Anchor material for external pinning: entry count, last
+        seq and tip hash from one consistent snapshot. Record these
+        somewhere the ledger writer cannot rewrite, then pin them
+        via verify(expected_tip_hash=..., expected_count=...)."""
+        self._check_open()
+        with self._lock:
+            entries = self._entries_locked()
+            ok, _ = verify_entries(entries, signer=self.signer,
+                                   max_entries=None)
+            return {"entry_count": len(entries),
+                    "last_seq": entries[-1]["seq"] if entries else None,
+                    "tip_hash": entries[-1]["hash"] if entries else GENESIS,
+                    "chain_valid": ok}
+
+    def verify(self, entries=None, expected_tip_hash=None,
+               expected_count=None):
+        """Verify the chain. Tail truncation/rollback is undetectable
+        from the DB alone — pin expected_tip_hash/expected_count from
+        an earlier export or anchor to catch it."""
+        if entries is None:
+            try:
+                entries = self.entries()
+            except sqlite3.Error as e:
+                return False, [f"ledger unreadable: {e}"]
+        ok, problems = verify_entries(entries, signer=self.signer,
+                                      max_entries=None)  # own DB
+        if expected_tip_hash is not None:
+            if not isinstance(expected_tip_hash, str):
+                ok = False
+                problems.append("expected_tip_hash must be a string")
+            else:
+                tip = entries[-1].get("hash") if isinstance(entries, list) \
+                    and entries and isinstance(entries[-1], dict) else GENESIS
+                if not isinstance(tip, str) or not hmac.compare_digest(
+                        tip, expected_tip_hash):
+                    ok = False
+                    problems.append("tip_hash does not match pinned tip "
+                                    "(truncated/rolled back/forked?)")
+        if expected_count is not None:
+            if not isinstance(expected_count, int) \
+                    or isinstance(expected_count, bool) \
+                    or expected_count < 0:
+                ok = False
+                problems.append("expected_count must be a non-negative int")
+            elif not isinstance(entries, list) \
+                    or len(entries) != expected_count:
+                ok = False
+                problems.append("entry count does not match pinned count")
+        return ok, problems
+
+    def replay(self, contract_id, verify=True):
+        """Timeline for a contract. Verifies the full chain first by
+        default: replaying a tampered DB must not present a forged
+        timeline as fact. Verification and filtering use ONE
+        snapshot — verifying then re-reading was a TOCTOU window in
+        which a tamper could land between the two reads.
+        contract_id=None is rejected: it used to mean "all contracts"
+        and leak every timeline to a caller asking for one."""
+        contract_id = _norm_text("contract_id", contract_id,
+                                 MAX_CONTRACT_LEN)
+        with self._lock:
+            all_entries = self.entries()
+            if verify:
+                ok, problems = verify_entries(
+                    all_entries, signer=self.signer, max_entries=None)
+                if not ok:
+                    raise ValueError("chain invalid, refusing to replay: "
+                                     + "; ".join(problems[:5]))
+            return [{"seq": e["seq"], "ts": e["ts"], "kind": e["kind"],
+                     "payload": e["payload"], "hash": e["hash"]}
+                    for e in all_entries
+                    if e["contract_id"] == contract_id]
+
+    def export_pack(self, contract_id=None):
+        self._check_open()
+        if contract_id is not None:
+            # Validate before signing: export_pack(123) used to mint
+            # a signed pack that could never verify.
+            contract_id = _norm_text("contract_id", contract_id,
+                                     MAX_CONTRACT_LEN)
+        with self._lock:  # consistent snapshot vs concurrent appends
+            all_entries = self.entries()
+            entries = [e for e in all_entries
+                       if contract_id is None
+                       or e["contract_id"] == contract_id]
+            # Flag reflects the FULL chain, not just the exported slice:
+            # a slice can look clean while the ledger around it is cut.
+            ok, _ = verify_entries(all_entries, signer=self.signer,
+                               max_entries=None)
+            pack = {"pack_version": 3,
+                    "issuer": "Markovski Systems — Witnesr",
+                    "exported_at": time.time(), "contract_id": contract_id,
+                    "sig_alg": self.signer.alg,
+                    "public_key": self.signer.pub_b64,
+                    "entry_count": len(entries),
+                    "first_seq": entries[0]["seq"] if entries else None,
+                    "last_seq": entries[-1]["seq"] if entries else None,
+                    "entries": entries,
+                    "tip_hash": entries[-1]["hash"] if entries else GENESIS,
+                    "entries_digest": _entries_digest(entries),
+                    "chain_valid_at_export": ok}
+            pack["pack_signature"] = self.signer.sign(
+                "witnesr-pack-v3:" + canonical(_pack_core(pack)))
+            return pack
+
+def _entries_digest(entries):
+    # Pack core previously bound only tip/count/first/last, so a middle
+    # entry of a partial (per-contract) pack could be spliced in from
+    # another ledger sharing the key. Bind every entry hash, in order.
+    return hashlib.sha256(canonical(
+        [e.get("hash") if isinstance(e, dict) else None
+         for e in entries]).encode()).hexdigest()
+
+def _pack_core(pack):
+    keys = ["pack_version", "issuer", "exported_at",
+            "chain_valid_at_export", "contract_id", "tip_hash",
+            "entry_count", "first_seq", "last_seq", "sig_alg",
+            "public_key"]
+    if pack.get("pack_version") == 3:
+        keys.append("entries_digest")
+    return {k: pack.get(k) for k in keys}
+
+def _as_signer(key, signer, public_key):
+    given = [v for v in (key, signer, public_key) if v is not None]
+    if len(given) > 1:
+        raise ValueError("supply only one of key/signer/public_key")
+    if signer is not None:
+        return signer
+    if public_key is not None:
+        return Signer(public_key=public_key)
+    return Signer(key=key)
+
+_HEX = set("0123456789abcdef")
+
+def verify_entries(entries, key=None, partial=False, signer=None,
+                   public_key=None, max_entries=MAX_ENTRIES):
+    try:
+        signer = _as_signer(key, signer, public_key)
+    except Exception as e:
+        return False, [f"bad verification key: {e}"]
+    if signer.alg is None:
+        return False, ["no key or public_key supplied"]
+    problems, prev_hash, prev_seq, max_ts = [], GENESIS, 0, None
+    if not isinstance(entries, list):
+        return False, ["entries must be a list"]
+    if max_entries is not None and len(entries) > max_entries:
+        return False, [f"too many entries (max {max_entries})"]
+    now = time.time()
+    for e in entries:
+        try:
+            if not isinstance(e, dict) or set(e) != ENTRY_FIELDS:
+                problems.append("entry has missing/extra fields")
+                continue
+            seq, ts = e["seq"], e["ts"]
+            if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
+                problems.append(f"bad seq {seq!r}"); continue
+            if not isinstance(ts, (int, float)) or isinstance(ts, bool) \
+                    or not math.isfinite(ts) or ts <= 0 \
+                    or ts > now + MAX_FUTURE_TS:
+                problems.append(f"bad/future ts at seq {seq}")
+            _check_text("kind", e["kind"], MAX_KIND_LEN)
+            _check_text("contract_id", e["contract_id"],
+                        MAX_CONTRACT_LEN, allow_none=True)
+            if not isinstance(e["payload"], dict):
+                problems.append(f"payload not an object at seq {seq}")
+            else:
+                _check_payload(e["payload"])
+                if len(canonical(e["payload"]).encode()) \
+                        > MAX_PAYLOAD_BYTES:
+                    problems.append(f"payload too large at seq {seq}")
+            for f in ("hash", "prev_hash"):
+                v = e[f]
+                if not isinstance(v, str) or len(v) != 64 \
+                        or any(c not in _HEX for c in v):
+                    problems.append(f"bad {f} format at seq {seq}")
+            # Against the max ts seen, not just the previous entry:
+            # stepping back 299s/entry otherwise walks arbitrarily
+            # far into the past while every step looks like skew.
+            if max_ts is not None and isinstance(ts, (int, float)) \
+                    and not isinstance(ts, bool) \
+                    and ts < max_ts - MAX_FUTURE_TS:
+                problems.append(f"timestamp goes backwards at seq {seq}")
+            if not partial:
+                if seq != prev_seq + 1:
+                    problems.append(f"seq gap at {seq}")
+                if e["prev_hash"] != prev_hash:
+                    problems.append(f"chain break at seq {seq}")
+            elif prev_seq and seq == prev_seq + 1 \
+                    and e["prev_hash"] != prev_hash:
+                problems.append(f"chain break at seq {seq}")
+            if seq <= prev_seq:
+                problems.append(f"seq out of order/duplicate at {seq}")
+            h = entry_hash(e["prev_hash"], seq, ts, e["kind"],
+                           e["contract_id"], e["payload"])
+            if not isinstance(e["hash"], str) or \
+                    not hmac.compare_digest(h, e["hash"]):
+                problems.append(f"hash mismatch at seq {seq} (tampered?)")
+            if not signer.verify_sig(e["hash"], e["signature"]):
+                problems.append(
+                    f"bad signature at seq {seq} (wrong key or forged)")
+            prev_hash, prev_seq = e["hash"], seq
+            if isinstance(ts, (int, float)) and not isinstance(ts, bool) \
+                    and math.isfinite(ts):
+                max_ts = ts if max_ts is None else max(max_ts, ts)
+        except Exception:
+            problems.append("malformed entry (missing/wrong-typed fields)")
+        if len(problems) >= 50:
+            # A forged 100k-entry pack must not buy 100k signature
+            # verifications (or a multi-MB problems list) once it is
+            # already certainly invalid.
+            problems.append("too many problems; verification stopped early")
+            break
+    return (not problems), problems
+
+def verify_pack(pack, key=None, public_key=None, expected_tip_hash=None,
+                min_last_seq=None):
+    """Verify with public_key (Ed25519, preferred), pack's embedded public
+    key if none given, or legacy HMAC key. NOTE: an embedded public key
+    proves internal consistency, not identity — pin the issuer's real
+    public key out-of-band for cross-owner trust. A stale/rolled-back
+    pack still verifies on its own; pin expected_tip_hash or
+    min_last_seq from a fresher anchor to reject replays of old packs.
+    Never raises on malformed input: returns (False, problems)."""
+    if not isinstance(pack, dict):
+        return False, ["pack must be an object"]
+    version = pack.get("pack_version")
+    if not isinstance(version, int) or isinstance(version, bool) \
+            or version not in (2, 3):
+        return False, [f"unsupported pack_version {version!r}"]
+    expected_fields = PACK_FIELDS_V3 if version == 3 else PACK_FIELDS
+    if set(pack) != expected_fields:
+        return False, ["pack has missing/extra fields"]
+    entries = pack["entries"]
+    if not isinstance(entries, list):
+        return False, ["entries must be a list"]
+    if len(entries) > MAX_ENTRIES:
+        return False, [f"too many entries (max {MAX_ENTRIES})"]
+    if key is not None and public_key is not None:
+        return False, ["supply only one of key/public_key"]
+    if expected_tip_hash is not None \
+            and not isinstance(expected_tip_hash, str):
+        return False, ["expected_tip_hash must be a string"]
+    if min_last_seq is not None and (
+            not isinstance(min_last_seq, int)
+            or isinstance(min_last_seq, bool) or min_last_seq < 0):
+        return False, ["min_last_seq must be a non-negative int"]
+    # Cheap structural checks before any signature work (CPU DoS).
+    problems = []
+    if not isinstance(pack["entry_count"], int) \
+            or isinstance(pack["entry_count"], bool) \
+            or pack["entry_count"] != len(entries):
+        problems.append("entry_count mismatch (truncated/extended)")
+    if not isinstance(pack["exported_at"], (int, float)) \
+            or isinstance(pack["exported_at"], bool) \
+            or not math.isfinite(pack["exported_at"]) \
+            or pack["exported_at"] <= 0 \
+            or pack["exported_at"] > time.time() + MAX_FUTURE_TS:
+        problems.append("bad/future exported_at")
+    if not isinstance(pack["issuer"], str) or not pack["issuer"] \
+            or len(pack["issuer"]) > 128 or _bad_text(pack["issuer"]):
+        problems.append("bad issuer")
+    for f in ("first_seq", "last_seq"):
+        v = pack[f]
+        if v is not None and (not isinstance(v, int)
+                              or isinstance(v, bool) or v < 1):
+            problems.append(f"bad {f}")
+    for f in ("tip_hash", "entries_digest") if version == 3 \
+            else ("tip_hash",):
+        v = pack[f]
+        if not isinstance(v, str) or len(v) != 64 \
+                or any(c not in _HEX for c in v):
+            problems.append(f"bad {f} format")
+    # sig_alg and public_key must agree: an "hmac" pack carrying a
+    # public key (or vice versa) is key-confusion bait.
+    if pack["sig_alg"] == "ed25519":
+        if not isinstance(pack["public_key"], str):
+            problems.append("ed25519 pack without public_key")
+    elif pack["sig_alg"] == "hmac-sha256":
+        if pack["public_key"] is not None:
+            problems.append("hmac pack carrying a public_key")
+    else:
+        problems.append("unknown sig_alg")
+    # A pack cannot have been exported before its newest entry
+    # existed (beyond clock skew): backdated export metadata.
+    entry_ts = [e["ts"] for e in entries if isinstance(e, dict)
+                and isinstance(e.get("ts"), (int, float))
+                and not isinstance(e.get("ts"), bool)
+                and math.isfinite(e["ts"])]
+    if entry_ts and isinstance(pack["exported_at"], (int, float)) \
+            and not isinstance(pack["exported_at"], bool) \
+            and math.isfinite(pack["exported_at"]) \
+            and pack["exported_at"] < max(entry_ts) - MAX_FUTURE_TS:
+        problems.append("exported_at predates newest entry")
+    if pack["contract_id"] is not None:
+        try:
+            _check_text("contract_id", pack["contract_id"],
+                        MAX_CONTRACT_LEN)
+        except ValueError:
+            problems.append("bad contract_id")
+    if pack["chain_valid_at_export"] is not True:
+        problems.append("chain was not valid at export")
+    if version == 2 and pack["contract_id"] is not None:
+        # v2 core did not bind the entry list: partial packs could be
+        # spliced. Full v2 packs are chain-bound and still accepted.
+        problems.append("legacy v2 partial pack cannot be verified "
+                        "against splicing; re-export as v3")
+    if problems:
+        return False, problems
+    try:
+        if public_key is not None:
+            signer = Signer(public_key=public_key)
+        elif key is not None:
+            signer = Signer(key=key)
+        elif pack.get("public_key"):
+            signer = Signer(public_key=pack["public_key"])
+        else:
+            return False, ["no key or public_key supplied"]
+    except Exception as e:
+        return False, [f"bad verification key: {e}"]
+    if signer.alg is None:
+        return False, ["no key or public_key supplied"]
+    if public_key is not None and pack.get("public_key") \
+            and not hmac.compare_digest(signer.pub_b64,
+                                        str(pack["public_key"])):
+        return False, ["pack public_key does not match pinned public key"]
+    ok, problems = verify_entries(
+        entries, signer=signer, partial=pack.get("contract_id") is not None)
+    tip = entries[-1].get("hash", "") if entries and isinstance(entries[-1], dict) else (GENESIS if not entries else "")
+    if not hmac.compare_digest(str(tip), str(pack.get("tip_hash", ""))):
+        ok = False; problems.append("tip_hash mismatch (entries added/removed)")
+    if expected_tip_hash is not None and not hmac.compare_digest(
+            str(pack.get("tip_hash", "")), str(expected_tip_hash)):
+        ok = False; problems.append(
+            "tip_hash does not match pinned tip (stale/rolled-back pack?)")
+    if min_last_seq is not None and (
+            not isinstance(pack.get("last_seq"), int)
+            or pack["last_seq"] < min_last_seq):
+        ok = False; problems.append("pack is older than pinned min_last_seq")
+    if version == 3 and not hmac.compare_digest(
+            _entries_digest(entries), str(pack.get("entries_digest", ""))):
+        ok = False; problems.append("entries_digest mismatch (spliced entries)")
+    if pack.get("contract_id") is not None and any(
+            isinstance(e, dict) and e.get("contract_id") != pack["contract_id"]
+            for e in entries):
+        ok = False; problems.append("entry from another contract in pack")
+    if entries and pack.get("first_seq") != (
+            entries[0].get("seq") if isinstance(entries[0], dict) else None):
+        ok = False; problems.append("first_seq mismatch")
+    if not entries and (pack.get("first_seq") is not None
+                        or pack.get("last_seq") is not None):
+        ok = False; problems.append("empty pack with first/last seq set")
+    if pack.get("sig_alg") != signer.alg:
+        ok = False; problems.append("sig_alg does not match verification key")
+    if entries and pack.get("last_seq") != (
+            entries[-1].get("seq") if isinstance(entries[-1], dict) else None):
+        ok = False; problems.append("last_seq mismatch")
+    try:
+        core_msg = canonical(_pack_core(pack))
+    except Exception:
+        return False, problems + ["malformed pack metadata"]
+    if version == 3:
+        core_msg = "witnesr-pack-v3:" + core_msg
+    if not signer.verify_sig(core_msg, pack.get("pack_signature", "")):
+        ok = False; problems.append("pack signature invalid")
+    return ok, problems
