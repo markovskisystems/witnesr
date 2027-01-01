@@ -15,6 +15,7 @@ def main(argv=None):
     e = sub.add_parser("export"); e.add_argument("--contract-id")
     e.add_argument("--out", default="evidence-pack.json")
     v = sub.add_parser("verify-pack"); v.add_argument("pack")
+    v.add_argument("--public-key", help="pin issuer Ed25519 public key (base64)")
     args = p.parse_args(argv)
     if args.cmd == "keygen":
         priv, pub = generate_keypair()
@@ -25,7 +26,8 @@ def main(argv=None):
     key = os.environ.get("WITNESR_KEY", "") or None
     if args.cmd == "verify-pack":
         pack = json.load(open(args.pack))
-        ok, problems = verify_pack(pack, key=key)
+        ok, problems = verify_pack(pack, key=None if args.public_key else key,
+                                   public_key=args.public_key)
         print("PACK VALID" if ok else "PACK INVALID: " + "; ".join(problems))
         return 0 if ok else 1
     led = Ledger(args.db, key=key, private_key=priv)
@@ -45,6 +47,7 @@ def main(argv=None):
     elif args.cmd == "export":
         pack = led.export_pack(args.contract_id)
         json.dump(pack, open(args.out, "w"), indent=2)
+        os.chmod(args.out, 0o600)
         print(f"evidence pack -> {args.out} ({len(pack['entries'])} entries)")
     return 0
 

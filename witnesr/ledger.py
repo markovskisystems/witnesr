@@ -20,6 +20,8 @@ MAX_PAYLOAD_BYTES = 64 * 1024
 MAX_KIND_LEN = 64
 MAX_CONTRACT_LEN = 128
 MAX_FUTURE_TS = 300  # seconds of clock skew tolerated
+MAX_IDEM_LEN = 128
+MAX_PAYLOAD_DEPTH = 32
 
 def canonical(obj) -> str:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"),
@@ -147,10 +149,15 @@ class Ledger:
         self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_idem "
                         "ON entries(idem_key) WHERE idem_key IS NOT NULL")
         self.db.commit()
-        try:
-            os.chmod(self.db_path, 0o600)
-        except OSError:
-            pass
+        self._chmod_db()
+    def _chmod_db(self):
+        # DB + WAL/SHM sidecars: WAL holds the same sealed payloads and
+        # was created 0640 while the DB itself was 0600 (full test 1 Jan).
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                os.chmod(self.db_path + suffix, 0o600)
+            except OSError:
+                pass
 
     @property
     def public_key(self):
@@ -166,6 +173,25 @@ class Ledger:
                 not isinstance(contract_id, str)
                 or len(contract_id) > MAX_CONTRACT_LEN):
             raise ValueError("contract_id must be a short string")
+        def _check_payload(obj, depth=0):
+            if depth > MAX_PAYLOAD_DEPTH:
+                raise ValueError("payload nested too deeply")
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    if not isinstance(k, str):
+                        # {1:.., True:..} silently collapsed to one key
+                        # and non-string keys coerce on JSON round-trip.
+                        raise ValueError("payload keys must be strings")
+                    _check_payload(v, depth + 1)
+            elif isinstance(obj, (list, tuple)):
+                for v in obj:
+                    _check_payload(v, depth + 1)
+        _check_payload(payload)
+        if idempotency_key is not None and (
+                not isinstance(idempotency_key, str)
+                or not idempotency_key
+                or len(idempotency_key) > MAX_IDEM_LEN):
+            raise ValueError("idempotency_key must be a short string")
         body = canonical(payload)  # raises on NaN / non-JSON types
         if len(body.encode()) > MAX_PAYLOAD_BYTES:
             raise ValueError(f"payload too large (max {MAX_PAYLOAD_BYTES} bytes)")
@@ -182,9 +208,20 @@ class Ledger:
                     (str(idempotency_key),)).fetchone()
                 if row:  # replay of same append: return original, no dup
                     d = dict(row); d["payload"] = json.loads(d["payload"])
-                    d.pop("idem_key", None); return d
+                    d.pop("idem_key", None)
+                    if (d["kind"] != kind or d["payload"] != payload
+                            or d["contract_id"] != contract_id):
+                        # Same key, different verdict: silently returning
+                        # the original would lose the new seal entirely.
+                        raise ValueError(
+                            "idempotency_key already used for a different entry")
+                    return d
             row = self.db.execute(
-                "SELECT seq, hash FROM entries ORDER BY seq DESC LIMIT 1").fetchone()
+                "SELECT seq, hash, ts FROM entries ORDER BY seq DESC LIMIT 1").fetchone()
+            if row and ts < row["ts"] - MAX_FUTURE_TS:
+                # Backdating appends a self-invalidating chain (verify
+                # flags backwards ts): one bad append poisons the ledger.
+                raise ValueError("ts goes backwards beyond clock-skew tolerance")
             seq = (row["seq"] + 1) if row else 1
             prev = row["hash"] if row else GENESIS
             h = entry_hash(prev, seq, ts, kind, contract_id, payload)
@@ -193,7 +230,8 @@ class Ledger:
                 "INSERT INTO entries(seq,ts,kind,contract_id,payload,prev_hash,"
                 "hash,signature,idem_key) VALUES (?,?,?,?,?,?,?,?,?)",
                 (seq, ts, kind, contract_id, body, prev, h, sig,
-                 str(idempotency_key) if idempotency_key is not None else None))
+                 idempotency_key))
+        self._chmod_db()
         return {"seq": seq, "ts": ts, "kind": kind, "contract_id": contract_id,
                 "payload": payload, "prev_hash": prev, "hash": h, "signature": sig}
 
@@ -239,9 +277,13 @@ class Ledger:
         return pack
 
 def _pack_core(pack):
+    # issuer/exported_at/chain_valid_at_export were unsigned: anyone
+    # could relabel a pack's issuer or claim it was valid at export.
     return {k: pack.get(k) for k in
-            ("pack_version", "contract_id", "tip_hash", "entry_count",
-             "first_seq", "last_seq", "sig_alg", "public_key")}
+            ("pack_version", "issuer", "exported_at",
+             "chain_valid_at_export", "contract_id", "tip_hash",
+             "entry_count", "first_seq", "last_seq", "sig_alg",
+             "public_key")}
 
 def _as_signer(key, signer, public_key):
     if signer is not None:
@@ -305,6 +347,8 @@ def verify_pack(pack, key=None, public_key=None):
     if not isinstance(pack, dict):
         return False, ["pack must be an object"]
     entries = pack.get("entries", [])
+    if not isinstance(entries, list):
+        return False, ["entries must be a list"]
     signer = None
     if public_key:
         signer = Signer(public_key=public_key)
@@ -325,6 +369,18 @@ def verify_pack(pack, key=None, public_key=None):
     if pack.get("entry_count") is not None \
             and pack["entry_count"] != len(entries):
         ok = False; problems.append("entry_count mismatch (truncated/extended)")
+    if pack.get("contract_id") is not None and any(
+            isinstance(e, dict) and e.get("contract_id") != pack["contract_id"]
+            for e in entries):
+        ok = False; problems.append("entry from another contract in pack")
+    if entries and pack.get("first_seq") is not None \
+            and pack["first_seq"] != (entries[0].get("seq") if isinstance(entries[0], dict) else None):
+        ok = False; problems.append("first_seq mismatch")
+    if pack.get("sig_alg") is not None and signer is not None \
+            and pack["sig_alg"] != signer.alg:
+        ok = False; problems.append("sig_alg does not match verification key")
+    if isinstance(pack.get("entry_count"), bool):
+        ok = False; problems.append("entry_count must be an integer")
     if entries and pack.get("last_seq") is not None \
             and pack["last_seq"] != (entries[-1].get("seq") if isinstance(entries[-1], dict) else None):
         ok = False; problems.append("last_seq mismatch")
