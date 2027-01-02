@@ -52,6 +52,29 @@ MAX_FUTURE_TS = 300  # seconds of clock skew tolerated
 MAX_IDEM_LEN = 128
 MAX_PAYLOAD_DEPTH = 32
 MAX_ENTRIES = 100_000  # verify-side cap: unbounded packs are a CPU DoS
+MAX_SEQ = 2 ** 63 - 1  # seq is a SQLite INTEGER PRIMARY KEY (int64)
+
+def _valid_seq(v):
+    """A seq a real ledger can hold: int (never bool) in int64 range.
+    Anything larger cannot have come from SQLite — binding it back
+    into a query or inserting seq+1 raises raw OverflowError, and a
+    partial entry claiming it is not a slice of any real chain."""
+    return isinstance(v, int) and not isinstance(v, bool) \
+        and 1 <= v <= MAX_SEQ
+
+def _finite_number(v):
+    # math.isfinite() on a huge int raises OverflowError (int too
+    # large to convert to float) instead of returning False, so
+    # never call it on an unbounded int from untrusted input.
+    return isinstance(v, (int, float)) and not isinstance(v, bool) \
+        and (isinstance(v, int) or math.isfinite(v))
+
+def _valid_ts(v, now=None):
+    """Sane Unix timestamp: positive, not beyond clock-skew future.
+    The range comparison alone rejects NaN/inf/huge ints (int/float
+    comparison is exact) without isfinite()'s OverflowError."""
+    return _finite_number(v) and 0 < v <= \
+        (time.time() if now is None else now) + MAX_FUTURE_TS
 ENTRY_FIELDS = {"seq", "ts", "kind", "contract_id", "payload",
                 "prev_hash", "hash", "signature"}
 PACK_FIELDS = {"pack_version", "issuer", "exported_at", "contract_id",
@@ -82,11 +105,17 @@ def canonical(obj) -> str:
                       ensure_ascii=False, allow_nan=False)
 
 def entry_hash(prev_hash, seq, ts, kind, contract_id, payload) -> str:
+    # Pure hash of the given fields: seq/ts range validation is the
+    # append/verify paths' job (_valid_seq/_valid_ts), so a verifier
+    # can still hash a forged out-of-range entry to check it.
     # ts is stored in a REAL column: int ts hashed as "123" but read
     # back as 123.0, so an int-ts append used to poison its own chain.
     # Normalise to float here so append/verify/DB round-trip agree.
     if isinstance(ts, (int, float)) and not isinstance(ts, bool):
-        ts = float(ts)
+        try:
+            ts = float(ts)
+        except OverflowError:
+            raise ValueError("ts out of range") from None
     body = canonical({"seq": seq, "ts": ts, "kind": kind,
                       "contract_id": contract_id, "payload": payload})
     return hashlib.sha256((prev_hash + body).encode()).hexdigest()
@@ -443,7 +472,7 @@ def _validate_key_history(history, pinned_public_key=None):
             # re-arms it; a genuine successor is always fresh.
             problems.append(f"{where}: new_public_key reuses an earlier key")
         seq = rec["effective_from_seq"]
-        if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
+        if not _valid_seq(seq):
             problems.append(f"{where}: bad effective_from_seq")
         elif seq <= prev_seq:
             problems.append(f"{where}: effective_from_seq not increasing "
@@ -451,9 +480,7 @@ def _validate_key_history(history, pinned_public_key=None):
         else:
             prev_seq = seq
         ts = rec["rotated_at"]
-        if not isinstance(ts, (int, float)) or isinstance(ts, bool) \
-                or not math.isfinite(ts) or ts <= 0 \
-                or ts > now + MAX_FUTURE_TS:
+        if not _valid_ts(ts, now):
             problems.append(f"{where}: bad/future rotated_at")
         elif prev_ts is not None and ts < prev_ts - MAX_FUTURE_TS:
             problems.append(f"{where}: rotated_at goes backwards")
@@ -488,8 +515,7 @@ def _validate_key_history(history, pinned_public_key=None):
         keys.append(rec["new_public_key"])
         prev_hash = rec["rotation_hash"] \
             if isinstance(rec["rotation_hash"], str) else prev_hash
-        if isinstance(seq, int) and not isinstance(seq, bool) and seq >= 1 \
-                and _valid_pubkey(rec["new_public_key"]):
+        if _valid_seq(seq) and _valid_pubkey(rec["new_public_key"]):
             schedule.append((seq, Signer(public_key=rec["new_public_key"])))
     if keys[-1] != current:
         problems.append("key history current_public_key is not the last "
@@ -874,9 +900,7 @@ class Ledger:
         # (a tuple payload used to fail its own idempotent replay).
         payload = json.loads(body)
         ts = time.time() if ts is None else ts
-        if not isinstance(ts, (int, float)) or isinstance(ts, bool) \
-                or not math.isfinite(ts) or ts <= 0 \
-                or ts > time.time() + MAX_FUTURE_TS:
+        if not _valid_ts(ts):
             raise ValueError("ts must be a sane Unix timestamp")
         ts = float(ts)
         return self._append_entry(kind, payload, body, contract_id, ts,
@@ -975,6 +999,18 @@ class Ledger:
                     != expected_tip_hash):
                 raise ValueError(
                     "ledger tip changed during rotation; retry")
+            if row and not _valid_seq(row["seq"]):
+                raise ValueError(
+                    "ledger tip seq out of range; refusing to append")
+            if row and row["seq"] >= MAX_SEQ:
+                # seq+1 does not fit SQLite's int64 INTEGER: fail
+                # cleanly instead of a raw OverflowError from the
+                # INSERT binding. (An idempotent replay above still
+                # returns its original entry — it needs no new seq.)
+                raise ValueError(
+                    "ledger exhausted: seq space (SQLite int64) full "
+                    f"at {MAX_SEQ}; start a new ledger and anchor "
+                    "this one's tip")
             if row:
                 # Refuse to extend a chain whose tip this key did not
                 # sign: wrong-key appends used to pollute the ledger
@@ -1101,9 +1137,7 @@ class Ledger:
         if new_signer.pub_b64 == self.signer.pub_b64:
             raise ValueError("new key is the current key; nothing to rotate")
         ts = time.time() if ts is None else ts
-        if not isinstance(ts, (int, float)) or isinstance(ts, bool) \
-                or not math.isfinite(ts) or ts <= 0 \
-                or ts > time.time() + MAX_FUTURE_TS:
+        if not _valid_ts(ts):
             raise ValueError("ts must be a sane Unix timestamp")
         ts = float(ts)
         with self._lock, self._snapshot():
@@ -1114,6 +1148,10 @@ class Ledger:
         if not ok:
             raise ValueError("chain invalid, refusing to rotate: "
                              + "; ".join(problems[:5]))
+        if last_seq >= MAX_SEQ:
+            raise ValueError(
+                "ledger exhausted: seq space (SQLite int64) full "
+                f"at {MAX_SEQ}; start a new ledger instead of rotating")
         if info is None or info["current"] != self.signer.pub_b64:
             raise ValueError(
                 "this key is not the ledger's current signing key "
@@ -1282,9 +1320,11 @@ class Ledger:
                     ok, problems, _, _, history, _ = \
                         self._verify_db_locked()
                     for seq_want in (anchor_seq, previous_seq):
-                        if isinstance(seq_want, int) \
-                                and not isinstance(seq_want, bool) \
-                                and seq_want >= 1:
+                        # Bound before binding into SQLite: an anchor
+                        # claiming seq > int64 max raises OverflowError
+                        # on the query instead of failing verification
+                        # (the anchor check below rejects it cleanly).
+                        if _valid_seq(seq_want):
                             row = self.db.execute(
                                 "SELECT hash, ts FROM entries "
                                 "WHERE seq=?", (seq_want,)).fetchone()
@@ -1342,9 +1382,10 @@ class Ledger:
         if expected_count is not None:
             if not isinstance(expected_count, int) \
                     or isinstance(expected_count, bool) \
-                    or expected_count < 0:
+                    or not 0 <= expected_count <= MAX_SEQ:
                 ok = False
-                problems.append("expected_count must be a non-negative int")
+                problems.append(
+                    f"expected_count must be an int in 0..{MAX_SEQ}")
             elif entries.count != expected_count:
                 ok = False
                 problems.append("entry count does not match pinned count")
@@ -1604,7 +1645,7 @@ def _verify_iter(entries, signer, partial=False, max_entries=MAX_ENTRIES,
         rot_by_seq = {r["effective_from_seq"]: r
                       for r in history["rotations"]
                       if isinstance(r, dict)
-                      and isinstance(r.get("effective_from_seq"), int)}
+                      and _valid_seq(r.get("effective_from_seq"))}
     seen_rotations = set()
     for e in entries:
         count += 1
@@ -1619,11 +1660,12 @@ def _verify_iter(entries, signer, partial=False, max_entries=MAX_ENTRIES,
                 problems.append("entry has missing/extra fields")
                 continue
             seq, ts = e["seq"], e["ts"]
-            if not isinstance(seq, int) or isinstance(seq, bool) or seq < 1:
-                problems.append(f"bad seq {seq!r}"); continue
-            if not isinstance(ts, (int, float)) or isinstance(ts, bool) \
-                    or not math.isfinite(ts) or ts <= 0 \
-                    or ts > now + MAX_FUTURE_TS:
+            if not _valid_seq(seq):
+                # No {seq!r}: repr of an absurd int is itself an
+                # error/DoS surface; the bound is the useful part.
+                problems.append(
+                    f"bad seq (must be an int in 1..{MAX_SEQ})"); continue
+            if not _valid_ts(ts, now):
                 problems.append(f"bad/future ts at seq {seq}")
             _check_text("kind", e["kind"], MAX_KIND_LEN)
             _check_text("contract_id", e["contract_id"],
@@ -1677,8 +1719,7 @@ def _verify_iter(entries, signer, partial=False, max_entries=MAX_ENTRIES,
                 else:
                     seen_rotations.add(seq)
             prev_hash, prev_seq = e["hash"], seq
-            if isinstance(ts, (int, float)) and not isinstance(ts, bool) \
-                    and math.isfinite(ts):
+            if _valid_ts(ts, now):
                 max_ts = ts if max_ts is None else max(max_ts, ts)
         except Exception:
             problems.append("malformed entry (missing/wrong-typed fields)")
@@ -1735,27 +1776,24 @@ def verify_pack(pack, key=None, public_key=None, expected_tip_hash=None,
         return False, ["expected_tip_hash must be a string"]
     if min_last_seq is not None and (
             not isinstance(min_last_seq, int)
-            or isinstance(min_last_seq, bool) or min_last_seq < 0):
-        return False, ["min_last_seq must be a non-negative int"]
+            or isinstance(min_last_seq, bool)
+            or not 0 <= min_last_seq <= MAX_SEQ):
+        return False, [f"min_last_seq must be an int in 0..{MAX_SEQ}"]
     # Cheap structural checks before any signature work (CPU DoS).
     problems = []
     if not isinstance(pack["entry_count"], int) \
             or isinstance(pack["entry_count"], bool) \
+            or not 0 <= pack["entry_count"] <= MAX_ENTRIES \
             or pack["entry_count"] != len(entries):
         problems.append("entry_count mismatch (truncated/extended)")
-    if not isinstance(pack["exported_at"], (int, float)) \
-            or isinstance(pack["exported_at"], bool) \
-            or not math.isfinite(pack["exported_at"]) \
-            or pack["exported_at"] <= 0 \
-            or pack["exported_at"] > time.time() + MAX_FUTURE_TS:
+    if not _valid_ts(pack["exported_at"]):
         problems.append("bad/future exported_at")
     if not isinstance(pack["issuer"], str) or not pack["issuer"] \
             or len(pack["issuer"]) > 128 or _bad_text(pack["issuer"]):
         problems.append("bad issuer")
     for f in ("first_seq", "last_seq"):
         v = pack[f]
-        if v is not None and (not isinstance(v, int)
-                              or isinstance(v, bool) or v < 1):
+        if v is not None and not _valid_seq(v):
             problems.append(f"bad {f}")
     for f in ("tip_hash", "entries_digest") if version in (3, 4) \
             else ("tip_hash",):
@@ -1776,12 +1814,8 @@ def verify_pack(pack, key=None, public_key=None, expected_tip_hash=None,
     # A pack cannot have been exported before its newest entry
     # existed (beyond clock skew): backdated export metadata.
     entry_ts = [e["ts"] for e in entries if isinstance(e, dict)
-                and isinstance(e.get("ts"), (int, float))
-                and not isinstance(e.get("ts"), bool)
-                and math.isfinite(e["ts"])]
-    if entry_ts and isinstance(pack["exported_at"], (int, float)) \
-            and not isinstance(pack["exported_at"], bool) \
-            and math.isfinite(pack["exported_at"]) \
+                and _finite_number(e.get("ts"))]
+    if entry_ts and _finite_number(pack["exported_at"]) \
             and pack["exported_at"] < max(entry_ts) - MAX_FUTURE_TS:
         problems.append("exported_at predates newest entry")
     if pack["contract_id"] is not None:
@@ -1954,27 +1988,29 @@ def _verify_anchor(anchor, key=None, public_key=None, min_last_seq=None,
         return False, ["supply only one of key/public_key"]
     if min_last_seq is not None and (
             not isinstance(min_last_seq, int)
-            or isinstance(min_last_seq, bool) or min_last_seq < 0):
-        return False, ["min_last_seq must be a non-negative int"]
+            or isinstance(min_last_seq, bool)
+            or not 0 <= min_last_seq <= MAX_SEQ):
+        return False, [f"min_last_seq must be an int in 0..{MAX_SEQ}"]
     problems = []
     if not isinstance(anchor["issuer"], str) or not anchor["issuer"] \
             or len(anchor["issuer"]) > 128 or _bad_text(anchor["issuer"]):
         problems.append("bad issuer")
-    if not isinstance(anchor["anchored_at"], (int, float)) \
-            or isinstance(anchor["anchored_at"], bool) \
-            or not math.isfinite(anchor["anchored_at"]) \
-            or anchor["anchored_at"] <= 0 \
-            or anchor["anchored_at"] > time.time() + MAX_FUTURE_TS:
+    if not _valid_ts(anchor["anchored_at"]):
         problems.append("bad/future anchored_at")
     count, last_seq = anchor["entry_count"], anchor["last_seq"]
-    if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+    if not isinstance(count, int) or isinstance(count, bool) \
+            or not 0 <= count <= MAX_SEQ:
         problems.append("bad entry_count")
-    elif count == 0:
+    if last_seq is not None and not _valid_seq(last_seq):
+        problems.append("bad last_seq")
+    if count == 0 and isinstance(count, int) \
+            and not isinstance(count, bool):
         if last_seq is not None:
             problems.append("empty anchor with last_seq set")
         if anchor["tip_hash"] != GENESIS:
             problems.append("empty anchor tip_hash is not genesis")
-    elif last_seq != count:
+    elif isinstance(count, int) and not isinstance(count, bool) \
+            and count > 0 and last_seq != count:
         # Anchors cover the full ledger, whose seqs are contiguous
         # from 1: count and last_seq are the same number.
         problems.append("anchor entry_count/last_seq inconsistent")

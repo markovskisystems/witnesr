@@ -1,9 +1,30 @@
 # Changelog
 
+## Suite v4.8 — 2027-01-02
+
+Adversarial round 9: 44 new attacks, 23 vulnerabilities fixed
+(Tripwr burst-and-silence, encoded claim bypass, contract budget).
+Replay extended to 17,241 sessions. 483->564 tests.
+
 ## Suite v4.7 — 2027-01-02
 
 Witnesr key rotation + external tip anchoring (rollback detection),
 Tripwr Witnesr chain-break signals, framing-safe. 431->483 tests.
+
+## Unreleased — seq-overflow hardening (local, not published)
+
+Seq bounded to SQLite int64 (`MAX_SEQ = 2**63-1`) on append and
+verify: appending past a tip at `2**63-1` now raises a clean
+"ledger exhausted" `ValueError` instead of raw `OverflowError` from
+the SQLite binding, and entries with seq outside int64 / non-int /
+bool are rejected as invalid (a validly signed partial entry at
+seq `2**70` previously verified). Same class bounded consistently:
+pack `first_seq`/`last_seq`/`entry_count`, anchor
+`entry_count`/`last_seq`, rotation `effective_from_seq`, caller
+`min_last_seq`/`expected_count`, and huge-int
+`ts`/`exported_at`/`anchored_at`/`rotated_at` (which crashed
+`math.isfinite()` with `OverflowError`) now fail cleanly everywhere.
+121 -> 131 tests.
 
 ## Unreleased — key rotation + signed tip anchoring (local, not published)
 
